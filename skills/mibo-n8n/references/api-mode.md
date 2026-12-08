@@ -60,7 +60,7 @@ The connection goes from the anchor's first main output to the node's main input
 
 ## Verify
 
-`n8n verify <workflowId> --confirm-host <host>` reports `connected` when a plan would change nothing, and checks the Mibo key when the helper can reach the Mibo API that issued it. Then ask the user to run the workflow for real and use `wait-trace --service <name> --since <time of run>`.
+`n8n verify <workflowId> --confirm-host <host>` reports `connected` when a plan would change nothing, and checks the Mibo key when the helper can reach the Mibo API that issued it. Then ask the user to run the workflow for real and use `wait-trace --workflow <workflow ID> --since <time of run>`.
 
 ## Rollback
 

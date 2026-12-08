@@ -77,9 +77,13 @@ export async function startFakeMibo(options = {}) {
 
   // A stored trace for an agent, created when missing. Pass hidden: true for a trace without message content.
   fake.addTrace = (serviceName, opts = {}) => {
-    let agent = fake.agents.find((x) => x.serviceName === serviceName);
+    // An n8n agent has no service name. It is keyed by the workflow ID and named after the workflow.
+    const workflowId = opts.workflowId ?? null;
+    let agent = workflowId ? fake.agents.find((x) => x.workflowId === workflowId) : fake.agents.find((x) => x.serviceName === serviceName);
     if (!agent) {
-      agent = { id: `0193a8f2-0000-7000-8000-${hex(6)}`, serviceName, lastTraceAt: null };
+      agent = workflowId
+        ? { id: `0193a8f2-0000-7000-8000-${hex(6)}`, type: 'n8n', workflowId, serviceName: null, name: opts.workflowName ?? 'n8n workflow', lastTraceAt: null }
+        : { id: `0193a8f2-0000-7000-8000-${hex(6)}`, type: 'custom', workflowId: null, serviceName, lastTraceAt: null };
       fake.agents.push(agent);
     }
     const at = opts.receivedAt ?? new Date().toISOString();
@@ -262,8 +266,8 @@ export async function startFakeMibo(options = {}) {
       if (m === 'GET' && p === '/public/setup/agents') {
         const page = paginate(url, fake.agents.map((a) => ({
           id: a.id,
-          untrustedContent: { notice: NOTICE, truncated: false, name: a.serviceName, serviceName: a.serviceName, workflowId: null },
-          type: 'custom',
+          untrustedContent: { notice: NOTICE, truncated: false, name: a.name ?? a.serviceName, serviceName: a.serviceName, workflowId: a.workflowId ?? null },
+          type: a.type ?? 'custom',
           state: a.lastTraceAt ? 'receiving' : 'waiting',
           archived: false,
           lastTraceAt: a.lastTraceAt,

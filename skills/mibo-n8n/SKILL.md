@@ -19,10 +19,10 @@ Run the helper as `node <this folder>/scripts/mibo.mjs <command>` from the proje
    - Guided: follow [guided](references/guided.md), one step at a time, and wait for the user's answer after each.
    - API mode: follow [api mode](references/api-mode.md): `plan`, show the diff, then `apply` on approval.
    - Done when the node is the last node of the workflow, has the Mibo credential and Return Intermediate Steps is on for every AI Agent that has tools.
-6. **Run it for real.** Note the time, then ask the user to run the workflow once from the chat or the webhook. Run `wait-trace --service <name> --since <time of run>`. The name is the agent's service name in Mibo. For an n8n workflow Mibo names the agent after the workflow ID, so try the workflow ID first and ask the user to read the name from the agent's settings if no agent matches. Read `status`:
+6. **Run it for real.** Note the time, then ask the user to run the workflow once from the chat or the webhook. Run `wait-trace --workflow <workflow ID> --since <time of run>`. The workflow ID is the last part of the workflow's editor URL. Mibo names the agent after the workflow and keys it by that ID, so do not pass `--service`. Read `status`:
    - `received` with `contentCaptured` true: the trace arrived. Done.
    - `received-without-content`: the trace has no message content and Mibo hides it. Check for a Manual Trigger, an empty reply or the Include Input Data setting, using [n8n limits](references/n8n-limits.md).
-   - `timeout` with `agentSeen` false: the name did not match or nothing arrived. Ask the user to open the node's output pane. When the node reports `sent: false`, read [node output](references/node-output.md) and fix the cause. Otherwise check the name.
+   - `timeout` with `agentSeen` false: no n8n agent has this workflow ID yet, or nothing arrived. Ask the user to open the node's output pane. When the node reports `sent: false`, read [node output](references/node-output.md) and fix the cause. Otherwise check the workflow ID.
 7. **Hand off.** Offer `mibo-tests` once a trace is confirmed. For limits on what an n8n trace can hold, see [n8n limits](references/n8n-limits.md).
 
 ## Showing data from n8n

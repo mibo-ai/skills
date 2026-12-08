@@ -72,7 +72,8 @@ const HAS_CONTROL = new RegExp(CONTROL.source, 'u');
 
 // Strips terminal control characters from every string and labels each untrustedContent envelope.
 export function render(value, inEnvelope = false) {
-  if (typeof value === 'string') return value.replace(CONTROL, ' ').slice(0, 4000);
+  // A stored test is never cut by Mibo, because the caller edits it and sends it back, so inside an envelope the cap is the 100 KiB save limit.
+  if (typeof value === 'string') return value.replace(CONTROL, ' ').slice(0, inEnvelope ? 102400 : 4000);
   if (Array.isArray(value)) return value.map((v) => render(v, inEnvelope));
   if (value && typeof value === 'object') {
     const out = {};
@@ -571,7 +572,7 @@ async function cmdDoctor(ctx, dir) {
         count: list.length,
         withoutTrace: list.filter((a) => a.lastTraceAt == null).length,
         more: Boolean(agents.data?.nextCursor),
-        items: list.map((a) => ({ id: a.id, state: a.state, lastTraceAt: a.lastTraceAt, activeTestCount: a.activeTestCount, untrustedContent: a.untrustedContent })),
+        items: list.map((a) => ({ id: a.id, type: a.type ?? null, state: a.state, archived: a.archived, lastTraceAt: a.lastTraceAt, lastConnectionCheckAt: a.lastConnectionCheckAt ?? null, activeTestCount: a.activeTestCount, withoutContent: a.withoutContent ?? null, untrustedContent: a.untrustedContent })),
       };
     } catch (e) {
       if (e instanceof MiboError && ['UNAUTHORIZED', 'SETUP_TOKEN_EXPIRED'].includes(e.code)) {
@@ -912,8 +913,27 @@ function serviceOption(value) {
   return name;
 }
 
-const agentView = (a) => ({ id: a.id, state: a.state, archived: a.archived, lastTraceAt: a.lastTraceAt, withoutContent: a.withoutContent ?? null, untrustedContent: a.untrustedContent });
+const agentView = (a) => ({ id: a.id, type: a.type ?? null, state: a.state, archived: a.archived, lastTraceAt: a.lastTraceAt, withoutContent: a.withoutContent ?? null, untrustedContent: a.untrustedContent });
 const matchService = (agents, service) => agents.find((a) => a.untrustedContent?.serviceName === service) ?? null;
+
+// An n8n agent has no service name. Ingest keys it by the workflow ID.
+function workflowOption(value) {
+  if (value === undefined) return undefined;
+  const id = String(value).trim();
+  if (!ID_RE.test(id)) throw new MiboError('USAGE', '--workflow must be an n8n workflow ID: 1 to 64 letters, digits or hyphens.');
+  return id;
+}
+
+// One selector per call: a service name for code agents, a workflow ID for n8n.
+function agentSelector(opts) {
+  if (opts.service !== undefined && opts.workflow !== undefined) throw new MiboError('USAGE', 'Use either --service or --workflow, not both.');
+  const service = serviceOption(opts.service);
+  const workflow = workflowOption(opts.workflow);
+  const match = workflow !== undefined
+    ? (agents) => agents.find((a) => a.type === 'n8n' && a.untrustedContent?.workflowId === workflow) ?? null
+    : service !== undefined ? (agents) => matchService(agents, service) : null;
+  return { match, given: workflow !== undefined || service !== undefined, label: workflow !== undefined ? 'workflow ID' : 'service name' };
+}
 
 // One read of trace summaries, newest first, following cursors up to `maxPages`. `agent` narrows it to one agent.
 async function readTraces(ctx, origin, token, { agent, since, maxPages = 2 }) {
@@ -942,6 +962,8 @@ const traceView = (t) => ({
   platformId: t.platformId,
   receivedAt: t.receivedAt,
   verdict: t.verdict,
+  evaluationSkipReason: t.evaluationSkipReason ?? null,
+  guidance: t.guidance ?? null,
   hasToolCalls: t.hasToolCalls,
   untrustedContent: t.untrustedContent,
 });
@@ -955,18 +977,18 @@ function requireToken(ctx, dir) {
 async function cmdTraces(ctx, dir, opts) {
   await sweepPending(ctx, dir);
   const { origin, token } = requireToken(ctx, dir);
-  const service = serviceOption(opts.service);
+  const sel = agentSelector(opts);
   let agent = null;
-  if (service !== undefined) {
+  if (sel.given) {
     const list = await listAgents(ctx, origin, token);
-    agent = matchService(list.agents, service);
+    agent = sel.match(list.agents);
     if (!agent) {
       return {
         ok: true,
         command: 'traces',
         agent: null,
         agentsListComplete: list.complete,
-        hint: list.complete ? 'No agent has this service name yet. Check the spelling, or run the agent once.' : 'The agent list was cut short before a match. Try again.',
+        hint: list.complete ? `No agent has this ${sel.label} yet. Check it, or run the agent once.` : 'The agent list was cut short before a match. Try again.',
       };
     }
   }
@@ -990,8 +1012,8 @@ const POLL_STEPS_MS = [2000, 3000, 5000, 8000, 10000];
 async function cmdWaitTrace(ctx, dir, opts) {
   await sweepPending(ctx, dir);
   const { origin, token } = requireToken(ctx, dir);
-  const service = serviceOption(opts.service);
-  if (service === undefined) throw new MiboError('USAGE', 'wait-trace needs --service <name>.');
+  const sel = agentSelector(opts);
+  if (!sel.given) throw new MiboError('USAGE', 'wait-trace needs --service <name> or --workflow <id>.');
   const timeoutS = intOption(opts.timeout, 60, 1, 600, 'timeout');
   let since;
   if (opts.since !== undefined) {
@@ -1015,7 +1037,7 @@ async function cmdWaitTrace(ctx, dir, opts) {
     try {
       if (!agent) {
         const list = await listAgents(ctx, origin, token);
-        agent = matchService(list.agents, service);
+        agent = sel.match(list.agents);
       }
       if (agent) {
         const r = await readTraces(ctx, origin, token, { agent, since, maxPages: 1 });
@@ -1478,8 +1500,8 @@ const SPECS = {
   confirm: { dir: 'value' },
   check: { dir: 'value', service: 'value' },
   logout: { dir: 'value' },
-  traces: { dir: 'value', service: 'value' },
-  'wait-trace': { dir: 'value', service: 'value', timeout: 'value', since: 'value' },
+  traces: { dir: 'value', service: 'value', workflow: 'value' },
+  'wait-trace': { dir: 'value', service: 'value', workflow: 'value', timeout: 'value', since: 'value' },
   n8n: { dir: 'value', 'n8n-url': 'value', 'confirm-host': 'value', after: 'value', plan: 'value', 'node-n8n-url': 'value', backup: 'value', force: 'bool', 'delete-credential': 'bool' },
   version: {},
 };
