@@ -1,0 +1,29 @@
+# Editing, disabling and revisions
+
+1. Run `tests --agent <ID>` and find the test. Note its `version` and `editableWithToken`.
+2. A test with `editableWithToken: false` applies to all agents. Tell the user to change it in the dashboard.
+3. Show the user the change in plain words before sending it.
+
+## Commands
+
+- `test edit <id> <file> --version <n>`. The file holds only the fields to change: `name`, `description`, `content`, `context`, `platformId`, `status`, `confirmedCostClass`. A changed `content` replaces the whole content, so send the full content, not a patch of it.
+- `test disable <id> --version <n>` stops the test from evaluating. Traces already evaluated keep their results.
+- `test enable <id> --version <n>` turns it on again. For a paid class add `--confirm-cost <class>`, after the user accepted it.
+- `--confirm-cost` is also needed for a plain rename of an active paid test.
+
+## Versions
+
+- Every edit needs the version you read. A stale version returns `TEST_CASE_CHANGED`. Read the test again, show the user what changed, and only then repeat the edit.
+- The result carries the new version.
+
+## Revisions
+
+- Mibo stores the previous definition before each edit made this way, so an edit can be undone.
+- The dashboard restores a previous version. This skill cannot read or restore revisions. Tell the user where the undo is when they ask.
+- Mibo keeps the original definition and the last 20 revisions.
+
+## Limits
+
+- 200 edits and 200 created tests per workspace per UTC day through setup tokens. A daily cap answers with a wait until 00:00 UTC.
+- A test of an archived agent, or in a read-only workspace, is refused.
+- `DUPLICATE_TEST` means the edit makes the test identical to another. Say which one by ID.

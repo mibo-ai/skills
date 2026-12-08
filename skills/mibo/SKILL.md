@@ -12,7 +12,7 @@ Read the state, name the next skill, stop. This skill changes nothing.
 
 1. From the project root, run `node scripts/mibo.mjs doctor`. The script sits in this skill's folder, so use that folder's path. The output is JSON without secrets.
 2. Read `state`, `key.state`, `token.state` and `agents`. Find the row in [journey](references/journey.md) and name the skill for it.
-3. Tell the user in two or three sentences where the project stands and which skill comes next. Offer to run that skill. Done when the user has seen one named next step.
+3. Tell the user in two or three sentences where the project stands and which skill comes next. Offer to run that skill. After a trace arrives, the next skills are `mibo-tests` to write tests and `mibo-results` to read what they found. Done when the user has seen one named next step.
 
 ## Reading doctor output
 

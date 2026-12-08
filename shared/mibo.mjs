@@ -1,6 +1,8 @@
 // mibo.mjs: the helper the Mibo agent skills run on your machine. One file, no dependencies, Node 18+.
 // It signs this project in to Mibo through a browser approval, checks the connection, reports status and
-// reads trace summaries to confirm that a trace arrived.
+// reads trace summaries to confirm that a trace arrived. It also reads traces, results and authoring rules, validates, saves,
+// edits and disables tests (never deletes), replays them through Mibo and sends a bug report only after a second run
+// that names the SHA-256 of the exact text the user approved. Every request of those commands carries only the setup token.
 // Credentials: it sends them only to https://api.mibo-ai.com, or to a local Mibo stack you select
 // with MIBO_API_URL in your own shell (loopback only). It never follows a redirect with a credential.
 // It writes only MIBO_API_KEY to .env, only after Git confirms .env is ignored, and keeps the setup
@@ -10,7 +12,7 @@
 // Text written by users or traces is printed only inside labeled "untrustedContent" fields.
 // Run `node mibo.mjs version` to see this file's SHA-256 and compare it with the published value.
 
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -442,7 +444,7 @@ const bearer = (token) => ({ authorization: `Bearer ${token}` });
 // ---------- context ----------
 
 function usage() {
-  return 'Usage: mibo.mjs <doctor|login|confirm|check|traces|wait-trace|logout|n8n|version> [options]';
+  return 'Usage: mibo.mjs <doctor|login|confirm|check|traces|wait-trace|trace|test-draft|tests|authoring-rules|test|replay|replay-status|report|logout|n8n|version> [options]';
 }
 
 export function parseArgs(argv, spec) {
@@ -957,7 +959,7 @@ function agentSelector(opts) {
 }
 
 // One read of trace summaries, newest first, following cursors up to `maxPages`. `agent` narrows it to one agent.
-async function readTraces(ctx, origin, token, { agent, since, maxPages = 2 }) {
+async function readTraces(ctx, origin, token, { agent, since, maxPages = 2, content }) {
   const traces = [];
   let cursor = null;
   let total = 0;
@@ -966,6 +968,7 @@ async function readTraces(ctx, origin, token, { agent, since, maxPages = 2 }) {
     const q = ['limit=50'];
     if (agent) q.push(`platformId=${encodeURIComponent(agent.id)}`);
     if (since) q.push(`startDate=${encodeURIComponent(since)}`);
+    if (content === 'none') q.push('content=none');
     if (cursor) q.push(`cursor=${encodeURIComponent(cursor)}`);
     const r = await request(ctx, { origin, method: 'GET', route: `/public/setup/traces?${q.join('&')}`, headers: bearer(token), credentialed: true });
     const d = r.data ?? {};
@@ -992,15 +995,19 @@ const traceView = (t) => ({
 function requireToken(ctx, dir) {
   const { origin, tokenFile } = loadCredentials(ctx, dir);
   if (!tokenFile) throw new MiboError('NO_TOKEN', 'No setup token in .mibo/. Run the mibo-connect skill first.');
-  return { origin, token: tokenFile.token };
+  return { origin, token: tokenFile.token, workspaceId: tokenFile.workspaceId };
 }
 
 async function cmdTraces(ctx, dir, opts) {
   await sweepPending(ctx, dir);
   const { origin, token } = requireToken(ctx, dir);
+  if (opts.agent !== undefined && (opts.service !== undefined || opts.workflow !== undefined)) throw new MiboError('USAGE', 'Use one of --agent, --service or --workflow.');
+  const content = contentOption(opts.content);
   const sel = agentSelector(opts);
   let agent = null;
-  if (sel.given) {
+  if (opts.agent !== undefined) {
+    agent = { id: idArg(opts.agent, '--agent') };
+  } else if (sel.given) {
     const list = await listAgents(ctx, origin, token);
     agent = sel.match(list.agents);
     if (!agent) {
@@ -1013,11 +1020,11 @@ async function cmdTraces(ctx, dir, opts) {
       };
     }
   }
-  const r = await readTraces(ctx, origin, token, { agent });
+  const r = await readTraces(ctx, origin, token, { agent, content });
   return {
     ok: true,
     command: 'traces',
-    agent: agent ? agentView(agent) : undefined,
+    agent: agent && opts.agent === undefined ? agentView(agent) : undefined,
     total: r.total,
     hiddenWithoutContent: r.hiddenWithoutContent,
     more: r.more,
@@ -1513,6 +1520,412 @@ async function cmdN8nRollback(ctx, dir, n8n, opts, id, wfRoute) {
   return { ok: true, command: 'n8n', action: 'rollback', status: 'restored', workflow: workflowView(rec.workflow), backup: `.mibo/n8n-backups/${name}`, credential };
 }
 
+// ---------- tests, results, replay and reports ----------
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const COST_CLASSES = ['free', 'classifier', 'ai_evaluations'];
+const REPORT_SKILLS = ['mibo', 'mibo-connect', 'mibo-instrument', 'mibo-n8n', 'mibo-tests', 'mibo-results'];
+const TEST_FILE_MAX_BYTES = 100 * 1024;
+const EDIT_FIELDS = ['name', 'description', 'content', 'context', 'platformId', 'status', 'confirmedCostClass'];
+const MAX_PAGES = 20;
+const MAX_RATE_RETRIES = 2;
+const MAX_RETRY_AFTER_S = 30;
+const REPLAY_POLL_MS = 2000;
+
+const SECRET_PATTERNS = [
+  SECRET_SHAPES,
+  /\bsk-[A-Za-z0-9_-]{20,}/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bgh[pousr]_[A-Za-z0-9]{30,}/,
+  /\bxox[abprs]-[A-Za-z0-9-]{10,}/,
+  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\bBearer\s+[A-Za-z0-9._~+/-]{20,}/i,
+  /\b(?:api[_-]?key|secret|password|token)\b\s*[:=]\s*["']?[A-Za-z0-9._~+/-]{16,}/i,
+];
+
+// A time-ordered UUID (version 7 layout) for keys the client mints. `seed` makes it repeatable.
+function uuidV7(ctx, seed) {
+  const bytes = seed ? createHash('sha256').update(seed).digest().subarray(0, 16) : randomBytes(16);
+  const ts = BigInt(ctx.now());
+  for (let i = 0; i < 6; i++) bytes[i] = seed ? bytes[i] : Number((ts >> BigInt(8 * (5 - i))) & 0xffn);
+  bytes[6] = (bytes[6] & 0x0f) | 0x70;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const h = bytes.toString('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+}
+
+function idArg(value, what) {
+  if (typeof value !== 'string' || !ID_RE.test(value)) throw new MiboError('USAGE', `${what} must be an ID: 1 to 64 letters, digits or hyphens.`);
+  return value;
+}
+
+function contentOption(value) {
+  if (value === undefined) return undefined;
+  if (value !== 'none' && value !== 'truncated') throw new MiboError('USAGE', '--content must be none or truncated.');
+  return value;
+}
+
+const contentQuery = (opts) => (contentOption(opts.content) === 'none' ? ['content=none'] : []);
+const withQuery = (route, parts) => (parts.length ? `${route}?${parts.join('&')}` : route);
+const cursorQuery = (cursor) => (cursor ? [`cursor=${encodeURIComponent(cursor)}`] : []);
+
+// One setup-token request. A per-minute rate limit is retried a bounded number of times inside the wait the server names.
+// Every route the helper writes through is idempotent by key or by version, so a refused request is safe to repeat.
+async function tokenRequest(ctx, origin, token, method, route, body) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await request(ctx, { origin, method, route, headers: bearer(token), body, credentialed: true });
+    } catch (e) {
+      const wait = e instanceof MiboError ? e.extra.retryAfter : undefined;
+      if (!(e instanceof MiboError) || e.code !== 'RATE_LIMIT_EXCEEDED' || !wait || wait > MAX_RETRY_AFTER_S || attempt >= MAX_RATE_RETRIES) throw e;
+      await ctx.sleep(wait * 1000);
+    }
+  }
+}
+
+// The agent for a command: an agent ID, or a service name or workflow ID that the agent list resolves.
+async function resolveAgentId(ctx, origin, token, opts) {
+  const given = [opts.agent, opts.service, opts.workflow].filter((v) => v !== undefined);
+  if (given.length !== 1) throw new MiboError('USAGE', 'Name the agent with exactly one of --agent <ID>, --service <name> or --workflow <ID>.');
+  if (opts.agent !== undefined) return idArg(opts.agent, '--agent');
+  const sel = agentSelector(opts);
+  const list = await listAgents(ctx, origin, token);
+  const agent = sel.match(list.agents);
+  if (!agent) throw new MiboError('AGENT_NOT_FOUND', list.complete ? `No agent has this ${sel.label}.` : 'The agent list was cut short before a match. Try again.');
+  return agent.id;
+}
+
+function readJsonFile(ctx, dir, file, what) {
+  if (!file) throw new MiboError('USAGE', `${what} needs a file path.`);
+  const p = path.resolve(dir, file);
+  const st = lstatOrNull(p);
+  if (!st) throw new MiboError('FILE_NOT_FOUND', `${what} file not found.`);
+  if (st.isSymbolicLink() || !st.isFile()) throw new MiboError('FILE_REFUSED', `${what} file must be a regular file.`);
+  if (st.size > TEST_FILE_MAX_BYTES) throw new MiboError('FILE_TOO_LARGE', `${what} file is over ${TEST_FILE_MAX_BYTES} bytes, the limit for one request.`);
+  try {
+    return JSON.parse(fs.readFileSync(p, 'utf8'));
+  } catch {
+    throw new MiboError('FILE_NOT_JSON', `${what} file is not valid JSON.`);
+  }
+}
+
+const isObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+
+// A test file holds one test, an array of tests, or { testCases: [...] }.
+function testsFromFile(raw) {
+  const list = Array.isArray(raw) ? raw : Array.isArray(raw?.testCases) ? raw.testCases : isObject(raw) ? [raw] : null;
+  if (!list || list.length === 0 || list.length > 50 || !list.every(isObject)) {
+    throw new MiboError('USAGE', 'The file must hold one test object, or 1 to 50 tests as an array or { "testCases": [...] }.');
+  }
+  return list;
+}
+
+function checkFileTests(tests) {
+  tests.forEach((t, i) => {
+    if (typeof t.platformId !== 'string' || !ID_RE.test(t.platformId)) throw new MiboError('USAGE', `Test ${i} needs a platformId. Tests for all agents cannot be created here.`);
+    if ('organizationId' in t) throw new MiboError('USAGE', `Test ${i} has organizationId. The workspace comes from the setup token.`);
+  });
+}
+
+function costView(c) {
+  return isObject(c) ? { class: c.class, usesClassifier: c.usesClassifier, aiEvaluationsPerMatchingTrace: c.aiEvaluationsPerMatchingTrace, judgedImagesPerMatchingTrace: c.judgedImagesPerMatchingTrace } : null;
+}
+
+function validateView(d) {
+  return {
+    valid: d.valid,
+    errorsTruncated: d.errorsTruncated,
+    tests: (d.tests ?? []).map((t) => ({ index: t.index, valid: t.valid, errors: t.errors, warnings: t.warnings, duplicateOf: t.duplicateOf, cost: costView(t.cost) })),
+  };
+}
+
+async function postValidate(ctx, origin, token, tests) {
+  const r = await tokenRequest(ctx, origin, token, 'POST', '/public/setup/tests/validate', { testCases: tests });
+  return r.data ?? {};
+}
+
+async function cmdAuthoringRules(ctx, dir) {
+  await sweepPending(ctx, dir);
+  const { origin, token } = requireToken(ctx, dir);
+  const r = await tokenRequest(ctx, origin, token, 'GET', '/public/setup/authoring-rules');
+  return { ok: true, command: 'authoring-rules', rules: r.data };
+}
+
+async function cmdTrace(ctx, dir, opts, rest) {
+  await sweepPending(ctx, dir);
+  const { origin, token } = requireToken(ctx, dir);
+  const id = idArg(rest[0], 'The trace ID');
+  const maxPages = opts['max-pages'] === undefined ? 5 : intOption(opts['max-pages'], 5, 1, MAX_PAGES, '--max-pages');
+  const q = contentQuery(opts);
+  let first = null;
+  const results = [];
+  let cursor = null;
+  let pages = 0;
+  do {
+    const r = await tokenRequest(ctx, origin, token, 'GET', withQuery(`/public/setup/traces/${id}`, [...q, ...cursorQuery(cursor)]));
+    const d = r.data ?? {};
+    first ??= d;
+    if (Array.isArray(d.results)) results.push(...d.results);
+    cursor = d.nextCursor ?? null;
+    pages += 1;
+  } while (cursor && pages < maxPages);
+  return {
+    ok: true,
+    command: 'trace',
+    id: first.id,
+    platformId: first.platformId,
+    receivedAt: first.receivedAt,
+    verdict: first.verdict,
+    evaluationSkipReason: first.evaluationSkipReason,
+    guidance: first.guidance,
+    captured: first.captured,
+    untrustedContent: first.untrustedContent,
+    results,
+    resultsMore: Boolean(cursor),
+  };
+}
+
+async function cmdTestDraft(ctx, dir, opts, rest) {
+  await sweepPending(ctx, dir);
+  const { origin, token } = requireToken(ctx, dir);
+  const id = idArg(rest[0], 'The trace ID');
+  const r = await tokenRequest(ctx, origin, token, 'GET', withQuery(`/public/setup/traces/${id}/test-draft`, contentQuery(opts)));
+  const d = r.data ?? {};
+  return { ok: true, command: 'test-draft', traceId: d.traceId, platformId: d.platformId, untrustedContent: d.untrustedContent };
+}
+
+async function cmdTests(ctx, dir, opts) {
+  await sweepPending(ctx, dir);
+  const { origin, token } = requireToken(ctx, dir);
+  const platformId = await resolveAgentId(ctx, origin, token, opts);
+  if (opts.status !== undefined && !['ACTIVE', 'DISABLED'].includes(opts.status)) throw new MiboError('USAGE', '--status must be ACTIVE or DISABLED.');
+  const maxPages = opts['max-pages'] === undefined ? 5 : intOption(opts['max-pages'], 5, 1, MAX_PAGES, '--max-pages');
+  const tests = [];
+  let cursor = null;
+  let total = 0;
+  let pages = 0;
+  do {
+    const q = [`platformId=${encodeURIComponent(platformId)}`, ...(opts.status ? [`status=${opts.status}`] : []), ...cursorQuery(cursor)];
+    const r = await tokenRequest(ctx, origin, token, 'GET', `/public/setup/tests?${q.join('&')}`);
+    const d = r.data ?? {};
+    if (Array.isArray(d.tests)) tests.push(...d.tests);
+    total = Number(d.total) || 0;
+    cursor = d.nextCursor ?? null;
+    pages += 1;
+  } while (cursor && pages < maxPages);
+  return {
+    ok: true,
+    command: 'tests',
+    platformId,
+    total,
+    more: Boolean(cursor),
+    tests: tests.map((t) => ({
+      id: t.id,
+      platformId: t.platformId,
+      status: t.status,
+      scope: t.scope,
+      costClass: t.costClass,
+      version: t.version,
+      origin: t.origin,
+      lastTokenEdit: t.lastTokenEdit,
+      updatedAt: t.updatedAt,
+      editableWithToken: t.scope === 'agent',
+      untrustedContent: t.untrustedContent,
+    })),
+  };
+}
+
+function costClassOption(value) {
+  if (value === undefined) return undefined;
+  if (!COST_CLASSES.includes(value)) throw new MiboError('USAGE', `--confirm-cost must be one of ${COST_CLASSES.join(', ')}.`);
+  return value;
+}
+
+async function cmdTest(ctx, dir, opts, rest) {
+  await sweepPending(ctx, dir);
+  const [sub, a, b] = rest;
+  const { origin, token, workspaceId } = requireToken(ctx, dir);
+  const confirm = costClassOption(opts['confirm-cost']);
+  if (sub === 'validate') {
+    const tests = testsFromFile(readJsonFile(ctx, dir, a, 'The test'));
+    checkFileTests(tests);
+    return { ok: true, command: 'test validate', ...validateView(await postValidate(ctx, origin, token, tests)) };
+  }
+  if (sub === 'save') {
+    const tests = testsFromFile(readJsonFile(ctx, dir, a, 'The test'));
+    checkFileTests(tests);
+    // Validation runs first, so a refusal never reaches the save and the cost of each test is known before it is confirmed.
+    const checked = await postValidate(ctx, origin, token, tests);
+    if (checked.valid !== true) {
+      return { ok: false, command: 'test save', saved: false, reason: 'validation-failed', ...validateView(checked) };
+    }
+    const classes = new Map((checked.tests ?? []).map((t) => [t.index, t.cost?.class]));
+    // The creation key is derived from the workspace and the test, so a retry of the same file reuses it and an edit gets a new one.
+    const body = tests.map((t, i) => {
+      const { creationKey: _given, ...rest2 } = t;
+      const key = uuidV7(ctx, `${workspaceId}\n${JSON.stringify(rest2)}`);
+      const paid = confirm !== undefined && classes.get(i) === confirm && (t.status ?? 'ACTIVE') === 'ACTIVE';
+      return { ...rest2, creationKey: key, ...(paid && t.confirmedCostClass === undefined ? { confirmedCostClass: confirm } : {}) };
+    });
+    const r = await tokenRequest(ctx, origin, token, 'POST', '/public/setup/tests', { testCases: body });
+    return {
+      ok: true,
+      command: 'test save',
+      saved: true,
+      tests: (r.data?.tests ?? []).map((t) => ({ id: t.id, creationKey: t.creationKey, platformId: t.platformId, status: t.status, version: t.version, created: t.created, costClass: classes.get(body.findIndex((x) => x.creationKey === t.creationKey)) ?? null })),
+    };
+  }
+  if (sub === 'edit' || sub === 'disable' || sub === 'enable') {
+    const id = idArg(a, 'The test ID');
+    const version = Number(opts.version);
+    if (!Number.isInteger(version) || version < 1) throw new MiboError('USAGE', '--version must be the version number that `tests` showed for this test.');
+    let patch;
+    if (sub === 'edit') {
+      const raw = readJsonFile(ctx, dir, b, 'The edit');
+      if (!isObject(raw)) throw new MiboError('USAGE', 'The edit file must hold one JSON object.');
+      const bad = Object.keys(raw).filter((k) => !EDIT_FIELDS.includes(k));
+      if (bad.length) throw new MiboError('USAGE', `The edit file may hold only: ${EDIT_FIELDS.join(', ')}. Found: ${bad.map((k) => k.slice(0, 40)).join(', ')}.`);
+      if (Object.keys(raw).length === 0) throw new MiboError('USAGE', 'The edit file changes nothing.');
+      patch = raw;
+    } else {
+      patch = { status: sub === 'disable' ? 'DISABLED' : 'ACTIVE' };
+    }
+    if (confirm !== undefined) patch = { ...patch, confirmedCostClass: confirm };
+    const r = await tokenRequest(ctx, origin, token, 'PATCH', `/public/setup/tests/${id}`, { version, ...patch });
+    return { ok: true, command: `test ${sub}`, id: r.data?.id, status: r.data?.status, version: r.data?.version };
+  }
+  throw new MiboError('USAGE', 'Usage: test <validate|save> <file> | test <edit> <id> <file> --version <n> | test <disable|enable> <id> --version <n>.');
+}
+
+function replayView(d) {
+  return {
+    id: d.id,
+    trigger: d.trigger,
+    selected: d.selected,
+    evaluated: d.evaluated,
+    running: d.running,
+    isPartial: d.isPartial,
+    rows: (d.rows ?? []).map((r) => ({
+      traceId: r.traceId,
+      traceAvailable: r.traceAvailable,
+      executionId: r.executionId,
+      status: r.status,
+      reason: r.reason,
+      resultStatus: r.resultStatus,
+      matchedFilters: r.matchedFilters,
+      classificationConfidence: r.classificationConfidence,
+      untrustedContent: r.untrustedContent,
+    })),
+  };
+}
+
+// Waits while the replay runs, no faster than every two seconds, then reads the remaining row pages.
+async function readReplay(ctx, origin, token, id, first, { content, waitMs }) {
+  let page = first;
+  const deadline = ctx.now() + waitMs;
+  while (page.running === true && ctx.now() < deadline) {
+    await ctx.sleep(REPLAY_POLL_MS);
+    page = (await tokenRequest(ctx, origin, token, 'GET', withQuery(`/public/setup/replays/${id}`, content))).data ?? {};
+  }
+  const rows = [...(page.rows ?? [])];
+  let cursor = page.running === true ? null : page.nextCursor ?? null;
+  for (let i = 0; cursor && i < MAX_PAGES; i++) {
+    const more = (await tokenRequest(ctx, origin, token, 'GET', withQuery(`/public/setup/replays/${id}`, [...content, ...cursorQuery(cursor)]))).data ?? {};
+    rows.push(...(more.rows ?? []));
+    cursor = more.nextCursor ?? null;
+  }
+  return { ...replayView({ ...page, rows }), rowsMore: Boolean(cursor), stillRunning: page.running === true };
+}
+
+function waitOption(value) {
+  return value === undefined ? 60000 : intOption(value, 60, 0, 300, '--wait') * 1000;
+}
+
+async function cmdReplay(ctx, dir, opts, rest) {
+  await sweepPending(ctx, dir);
+  const { origin, token } = requireToken(ctx, dir);
+  const platformId = await resolveAgentId(ctx, origin, token, opts);
+  const content = contentQuery(opts);
+  const traceIds = opts.trace === undefined ? undefined : String(opts.trace).split(',').map((t) => idArg(t.trim(), '--trace'));
+  if (traceIds && (traceIds.length === 0 || traceIds.length > 20)) throw new MiboError('USAGE', '--trace takes 1 to 20 trace IDs.');
+  const confirmed = opts['confirm-evaluations'] === undefined ? 0 : intOption(opts['confirm-evaluations'], 0, 0, 1000, '--confirm-evaluations');
+  const requestId = opts['request-id'] === undefined ? uuidV7(ctx) : opts['request-id'];
+  if (!UUID_RE.test(requestId)) throw new MiboError('USAGE', '--request-id must be a UUID.');
+  let target;
+  if (opts.draft !== undefined) {
+    const draft = readJsonFile(ctx, dir, opts.draft, 'The draft');
+    if (!isObject(draft) || !isObject(draft.content)) throw new MiboError('USAGE', 'The draft file needs a name and a content object.');
+    target = { draftId: opts['draft-id'] ?? uuidV7(ctx, `${requestId}\ndraft`), draft: { name: draft.name, content: draft.content, ...(draft.context === undefined ? {} : { context: draft.context }) } };
+  } else {
+    target = { testCaseId: idArg(rest[0], 'The test ID') };
+  }
+  const body = { requestId, platformId, ...target, ...(traceIds ? { traceIds } : {}), confirmedAiEvaluations: confirmed };
+  // The request ID is the replay ID. It is printed first so a lost answer can be retried with --request-id.
+  ctx.emit(ctx.stdout, { ok: true, command: 'replay', status: 'starting', replayId: requestId });
+  const r = await tokenRequest(ctx, origin, token, 'POST', withQuery('/public/setup/replays', content), body);
+  const view = await readReplay(ctx, origin, token, requestId, r.data ?? {}, { content, waitMs: waitOption(opts.wait) });
+  return { ok: true, command: 'replay', confirmedAiEvaluations: confirmed, ...view };
+}
+
+async function cmdReplayStatus(ctx, dir, opts, rest) {
+  await sweepPending(ctx, dir);
+  const { origin, token } = requireToken(ctx, dir);
+  const id = idArg(rest[0], 'The replay ID');
+  const content = contentQuery(opts);
+  const first = (await tokenRequest(ctx, origin, token, 'GET', withQuery(`/public/setup/replays/${id}`, content))).data ?? {};
+  const view = await readReplay(ctx, origin, token, id, first, { content, waitMs: waitOption(opts.wait ?? '0') });
+  return { ok: true, command: 'replay-status', ...view };
+}
+
+// The report is read from a file, scanned for secrets and shown exactly as it would be sent. It is sent only by a second run that
+// names the SHA-256 of that text, so the approval covers the exact text and an edit between the two runs voids it.
+function reportBody(ctx, raw, secrets) {
+  if (!isObject(raw)) throw new MiboError('USAGE', 'The report file must hold one JSON object.');
+  const allowed = ['summary', 'details', 'skill', 'skillVersion', 'errorCode', 'requestId'];
+  const bad = Object.keys(raw).filter((k) => !allowed.includes(k));
+  if (bad.length) throw new MiboError('USAGE', `The report may hold only: ${allowed.join(', ')}.`);
+  const { summary, details, skill, errorCode, requestId } = raw;
+  const skillVersion = raw.skillVersion ?? VERSION;
+  const fail = (m) => { throw new MiboError('REPORT_INVALID', m); };
+  if (typeof summary !== 'string' || summary.length < 10 || summary.length > 200 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(summary)) fail('summary must be 10 to 200 characters on one line.');
+  if (details !== undefined && (typeof details !== 'string' || details.length > 4000 || /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/.test(details))) fail('details must be at most 4000 characters of text with line breaks only.');
+  if (!REPORT_SKILLS.includes(skill)) fail(`skill must be one of ${REPORT_SKILLS.join(', ')}.`);
+  if (typeof skillVersion !== 'string' || !/^[A-Za-z0-9.-]{1,32}$/.test(skillVersion)) fail('skillVersion must be at most 32 letters, digits, dots and hyphens.');
+  if (errorCode !== undefined && (typeof errorCode !== 'string' || !/^[A-Za-z0-9_]{1,64}$/.test(errorCode))) fail('errorCode must be at most 64 letters, digits and underscores.');
+  if (requestId !== undefined && (typeof requestId !== 'string' || !UUID_RE.test(requestId))) fail('requestId must be the UUID that a Mibo error reported.');
+  for (const [field, text] of [['summary', summary], ['details', details]]) {
+    if (typeof text !== 'string') continue;
+    if ([...secrets].some((s) => text.includes(s)) || SECRET_PATTERNS.some((re) => new RegExp(re.source, re.flags.replace('g', '')).test(text))) {
+      throw new MiboError('REPORT_CONTAINS_SECRET', `The ${field} looks like it holds a credential. Remove it and run again. Nothing was sent.`, { details: { field } });
+    }
+  }
+  return { summary, ...(details === undefined ? {} : { details }), skill, skillVersion, ...(errorCode === undefined ? {} : { errorCode }), ...(requestId === undefined ? {} : { requestId }) };
+}
+
+async function cmdReport(ctx, dir, opts, rest) {
+  await sweepPending(ctx, dir);
+  const { origin, token } = requireToken(ctx, dir);
+  const body = reportBody(ctx, readJsonFile(ctx, dir, rest[0], 'The report'), ctx.secrets);
+  const digest = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+  if (opts.approve === undefined) {
+    return {
+      ok: true,
+      command: 'report',
+      status: 'awaiting-approval',
+      sent: false,
+      textSha256: digest,
+      // Line breaks would be flattened in the JSON output, so the text is shown as lines, exactly as it will be sent.
+      report: { summary: body.summary, detailsLines: body.details === undefined ? [] : body.details.split('\n'), skill: body.skill, skillVersion: body.skillVersion, errorCode: body.errorCode ?? null, requestId: body.requestId ?? null },
+      next: `Show the text to the user. Only after the user approves it in this conversation, run again with --approve ${digest}.`,
+    };
+  }
+  if (opts.approve !== digest) throw new MiboError('APPROVAL_MISMATCH', 'The approval does not match the current text. Run without --approve to see the text again.');
+  const reportKey = uuidV7(ctx, `${digest}\nreport`);
+  const r = await tokenRequest(ctx, origin, token, 'POST', '/public/setup/reports', { reportKey, ...body });
+  return { ok: true, command: 'report', status: 'sent', sent: true, id: r.data?.id, reportStatus: r.data?.status, remainingToday: r.data?.remainingToday };
+}
+
 // ---------- entry ----------
 
 const SPECS = {
@@ -1521,9 +1934,17 @@ const SPECS = {
   confirm: { dir: 'value' },
   check: { dir: 'value', service: 'value' },
   logout: { dir: 'value' },
-  traces: { dir: 'value', service: 'value', workflow: 'value' },
+  traces: { dir: 'value', service: 'value', workflow: 'value', agent: 'value', content: 'value' },
   'wait-trace': { dir: 'value', service: 'value', workflow: 'value', timeout: 'value', since: 'value' },
   n8n: { dir: 'value', 'n8n-url': 'value', 'confirm-host': 'value', after: 'value', plan: 'value', 'node-n8n-url': 'value', backup: 'value', force: 'bool', 'delete-credential': 'bool' },
+  trace: { dir: 'value', content: 'value', 'max-pages': 'value' },
+  'test-draft': { dir: 'value', content: 'value' },
+  tests: { dir: 'value', agent: 'value', service: 'value', workflow: 'value', status: 'value', 'max-pages': 'value' },
+  'authoring-rules': { dir: 'value' },
+  test: { dir: 'value', version: 'value', 'confirm-cost': 'value' },
+  replay: { dir: 'value', agent: 'value', service: 'value', workflow: 'value', trace: 'value', draft: 'value', 'draft-id': 'value', content: 'value', 'confirm-evaluations': 'value', 'request-id': 'value', wait: 'value' },
+  'replay-status': { dir: 'value', content: 'value', wait: 'value' },
+  report: { dir: 'value', approve: 'value' },
   version: {},
 };
 
@@ -1554,6 +1975,14 @@ export async function run(argv, overrides = {}) {
     else if (command === 'check') result = await cmdCheck(ctx, dir, opts);
     else if (command === 'traces') result = await cmdTraces(ctx, dir, opts);
     else if (command === 'wait-trace') result = await cmdWaitTrace(ctx, dir, opts);
+    else if (command === 'trace') result = await cmdTrace(ctx, dir, opts, rest);
+    else if (command === 'test-draft') result = await cmdTestDraft(ctx, dir, opts, rest);
+    else if (command === 'tests') result = await cmdTests(ctx, dir, opts);
+    else if (command === 'authoring-rules') result = await cmdAuthoringRules(ctx, dir);
+    else if (command === 'test') result = await cmdTest(ctx, dir, opts, rest);
+    else if (command === 'replay') result = await cmdReplay(ctx, dir, opts, rest);
+    else if (command === 'replay-status') result = await cmdReplayStatus(ctx, dir, opts, rest);
+    else if (command === 'report') result = await cmdReport(ctx, dir, opts, rest);
     else if (command === 'n8n') result = await cmdN8n(ctx, dir, opts, rest);
     else result = await cmdLogout(ctx, dir);
     ctx.emit(ctx.stdout, result);
