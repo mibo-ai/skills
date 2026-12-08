@@ -413,3 +413,33 @@ test('the fake rejects fields n8n does not know on a node, the body or the crede
   assert.equal((await call('PUT', '/api/v1/workflows/wf1', { ...ok, nodes: [{ ...wf.nodes[0], extra: 1 }] })).status, 400);
   assert.equal((await call('POST', '/api/v1/credentials', { name: 'c', type: 't', data: { apiKey: 'k', stray: 1 } })).status, 400);
 });
+
+test('--node-n8n-url compares the full origin, so a cleartext or other-port twin of the confirmed host is refused', async (t) => {
+  const h = await setup(t);
+  const fetch = async () => new Response(JSON.stringify(chatAgentWorkflow()), { status: 200 });
+  const env = { N8N_BASE_URL: 'https://n8n.example.com' };
+  const run1 = (url) => h.go(['n8n', 'plan', 'wf1', '--confirm-host', 'n8n.example.com', '--node-n8n-url', url], { env, fetch });
+  assert.equal((await run1('http://n8n.example.com:443')).last.error.code, 'NODE_URL_REFUSED');
+  assert.equal((await run1('https://n8n.example.com:8443')).last.error.code, 'NODE_URL_REFUSED');
+  assert.equal((await run1('https://n8n.example.com')).last.status, 'changes');
+});
+
+test('whitespace-only N8N_NODE_API_KEY counts as unset, and a timed-out PUT that applied is applied without a new credential', async (t) => {
+  const h = await setup(t);
+  const p = await h.go(['n8n', 'plan', 'wf1', ...h.base], { env: { N8N_NODE_API_KEY: '   ' } });
+  assert.equal(p.last.credential.n8nKeyStored, 'N8N_API_KEY');
+  await h.apply();
+  h.n8n.workflows.get('wf1').nodes.find((n) => n.name === 'AI Agent').parameters.options.returnIntermediateSteps = false;
+  h.n8n.putAppliesThenFails = true;
+  const r = await h.apply();
+  assert.equal(r.last.status, 'applied');
+});
+
+test('a backup pruning failure is a warning after a successful apply and non-files are skipped', async (t) => {
+  const h = await setup(t);
+  mkdirSync(h.p('.mibo', 'n8n-backups', 'wf1-1.json'), { recursive: true, mode: 0o700 });
+  for (let i = 2; i <= 12; i++) writeFileSync(h.p('.mibo', 'n8n-backups', `wf1-${i}.json`), '{}', { mode: 0o600 });
+  const r = await h.apply();
+  assert.equal(r.last.status, 'applied');
+  assert.ok(existsSync(h.p('.mibo', 'n8n-backups', 'wf1-1.json')), 'a directory is left alone');
+});

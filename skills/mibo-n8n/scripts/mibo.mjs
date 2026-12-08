@@ -1195,7 +1195,7 @@ function resolveN8n(ctx, opts) {
   const key = ctx.env.N8N_API_KEY;
   if (!key) throw new MiboError('NO_N8N_KEY', 'Set N8N_API_KEY in your shell. The user creates it in n8n under Settings, n8n API. Never ask for it in chat.');
   secretsFor(ctx, key);
-  const nodeKey = ctx.env.N8N_NODE_API_KEY || null;
+  const nodeKey = ctx.env.N8N_NODE_API_KEY?.trim() || null;
   secretsFor(ctx, nodeKey);
   return { origin: u.origin, host, key, nodeKey, loopback: isLoopbackOrigin(u.origin) };
 }
@@ -1282,7 +1282,10 @@ function referencesCredential(wf, credentialId) {
 }
 
 function pruneN8nBackups(dir, id, keep = 10) {
-  for (const name of listN8nBackups(dir, id).slice(keep)) fs.rmSync(path.join(dir, '.mibo', 'n8n-backups', name), { force: true });
+  for (const name of listN8nBackups(dir, id).slice(keep)) {
+    const file = path.join(dir, '.mibo', 'n8n-backups', name);
+    if (lstatOrNull(file)?.isFile()) fs.rmSync(file, { force: true });
+  }
 }
 
 function putBody(wf) {
@@ -1313,7 +1316,7 @@ function nodeUrls(ctx, dir, n8n, opts, key) {
     }
     const plain = !u.username && !u.password && !u.search && !u.hash && (u.pathname === '/' || u.pathname === '/api/v1');
     const loopbackHost = ['127.0.0.1', '[::1]', 'localhost'].includes(u.hostname);
-    const sameHost = hostWithPort(u) === n8n.host;
+    const sameHost = u.origin === n8n.origin;
     if (!plain || !['http:', 'https:'].includes(u.protocol) || !(sameHost || (loopbackHost && u.protocol === 'http:'))) {
       throw new MiboError('NODE_URL_REFUSED', '--node-n8n-url must be the confirmed n8n host, or a loopback http address such as http://localhost:5678 for n8n in a container, with no credentials, query or fragment.');
     }
@@ -1411,7 +1414,8 @@ async function cmdN8n(ctx, dir, opts, rest) {
       // A timeout can hide a PUT that n8n applied. Read the workflow again before touching the credential.
       const now = await n8nRequest(ctx, n8n, 'GET', wfRoute).catch(() => null);
       if (!now) throw e;
-      if (!credentialId || !referencesCredential(now, credentialId)) throw e;
+      const landed = credentialId ? referencesCredential(now, credentialId) : planN8nChange(now, { after: opts.after, ...urls }).status === 'no-change';
+      if (!landed) throw e;
       put = now;
     }
     writeN8nBackup(dir, stamp, { version: 1, workflowId: id, host: n8n.host, createdCredentialId: credentialId, appliedVersionId: put?.versionId ?? null, workflow: wf });
@@ -1423,7 +1427,12 @@ async function cmdN8n(ctx, dir, opts, rest) {
     }
     throw e;
   }
-  pruneN8nBackups(dir, id);
+  const warnings = [];
+  try {
+    pruneN8nBackups(dir, id);
+  } catch {
+    warnings.push('backup-prune-failed');
+  }
   const after = await n8nRequest(ctx, n8n, 'GET', wfRoute);
   const check = planN8nChange(after, { after: opts.after, ...urls });
   return {
@@ -1436,6 +1445,7 @@ async function cmdN8n(ctx, dir, opts, rest) {
     remaining: check.changes,
     backup: `.mibo/n8n-backups/${stamp}`,
     rollback: `n8n rollback ${id}`,
+    ...(warnings.length ? { warnings } : {}),
     next: 'Run the workflow once for real, then confirm the trace with wait-trace.',
   };
 }
