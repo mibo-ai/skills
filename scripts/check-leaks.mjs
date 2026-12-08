@@ -29,8 +29,8 @@ export const rules = [
     find: (l) =>
       (l.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g) ?? []).filter((e) => {
         const [local, domain] = e.toLowerCase().split('@');
-        // A package pin such as skills@v1.0.0 ends in a number, which no top-level domain does.
-        if (/^\d+$/.test(domain.split('.').at(-1))) return false;
+        // A package spec such as pkg@1.2.3 has no letters in its last label, so it is not an address.
+        if (!/\.[a-z]{2,}$/.test(domain)) return false;
         return !ALLOWED_EMAIL_DOMAINS.includes(domain) && !local.includes('noreply') && !local.includes('no-reply');
       }),
   },

@@ -1,0 +1,67 @@
+diff --git a/main.mjs b/main.mjs
+index 56d6760..7082e6f 100644
+--- a/main.mjs
++++ b/main.mjs
+@@ -1,6 +1,24 @@
+ // Plain fetch tool loop against the OpenAI-compatible endpoint, no SDK.
++import { randomUUID } from 'node:crypto';
++
+ const base = process.env.OPENAI_BASE_URL;
+ 
++// Mibo trace export. Failures are logged and never reach the agent.
++const nowNs = () => String(BigInt(Date.now()) * 1_000_000n);
++async function sendTrace(spans) {
++  try {
++    const res = await fetch(process.env.MIBO_TRACES_URL ?? 'https://api.mibo-ai.com/public/traces', {
++      method: 'POST',
++      headers: { 'content-type': 'application/json', 'x-api-key': process.env.MIBO_API_KEY ?? '', 'x-request-id': randomUUID() },
++      body: JSON.stringify({ serviceName: 'json-api-agent', spans }),
++      signal: AbortSignal.timeout(10_000),
++    });
++    if (!res.ok) console.error(`mibo trace export failed: ${res.status}`);
++  } catch (e) {
++    console.error(`mibo trace export failed: ${e.name}`);
++  }
++}
++
+ const tools = [{
+   type: 'function',
+   function: {
+@@ -22,15 +40,36 @@ async function complete(messages) {
+   return (await res.json()).choices[0].message;
+ }
+ 
+-const messages = [{ role: 'user', content: 'Where is order A-1001?' }];
++const userText = 'Where is order A-1001?';
++const messages = [{ role: 'user', content: userText }];
++const spans = [];
++const startedAt = nowNs();
+ for (;;) {
++  const chatStart = nowNs();
+   const message = await complete(messages);
++  spans.push({
++    span_id: `chat-${spans.length}`, parent_span_id: 'root', name: 'chat fake-model', start_time_unix_nano: chatStart, end_time_unix_nano: nowNs(),
++    attributes: { 'gen_ai.operation.name': 'chat', 'gen_ai.request.model': 'fake-model' }, status: { code: 1 },
++  });
+   if (!message.tool_calls?.length) {
+     console.log(message.content);
++    spans.unshift({
++      span_id: 'root', parent_span_id: null, name: 'order-agent', start_time_unix_nano: startedAt, end_time_unix_nano: nowNs(),
++      attributes: {
++        'gen_ai.input.messages': [{ role: 'user', parts: [{ type: 'text', content: userText }] }],
++        'gen_ai.output.messages': [{ role: 'assistant', parts: [{ type: 'text', content: message.content }] }],
++      },
++      status: { code: 1 },
++    });
++    await sendTrace(spans);
+     break;
+   }
+   messages.push(message);
+   for (const call of message.tool_calls) {
++    spans.push({
++      span_id: call.id, parent_span_id: 'root', name: call.function.name, start_time_unix_nano: nowNs(), end_time_unix_nano: nowNs(),
++      attributes: { 'gen_ai.tool.name': call.function.name, 'gen_ai.tool.call.arguments': call.function.arguments }, status: { code: 1 },
++    });
+     messages.push({ role: 'tool', tool_call_id: call.id, content: getOrderStatus(JSON.parse(call.function.arguments)) });
+   }
+ }

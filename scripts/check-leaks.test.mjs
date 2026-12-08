@@ -22,6 +22,7 @@ const fixtures = {
     'https://github.com/mibo-ai/mibo-docs/issues',
     'npm i @mibo-ai/something and mibo-ai/mibo-testing-n8n-node#3',
     'contact support@example.com or noreply@mibo-ai.dev',
+    'npm install --save-exact @ai-sdk/otel@1.0.192 and uv add pkg==1.0',
     j('key = mibo_', 'live_', '<your-api-key>'),
     j('key = mibo_', 'live_', 'xxxxxxxxxxxx'),
     j('key = s', 'k-', 'xxxxxxxxxxxxxxxx'),

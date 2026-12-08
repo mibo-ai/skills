@@ -16,6 +16,7 @@ Pin a release tag, as the command shows. Do not install from a moving branch.
 | --- | --- |
 | `mibo` | See where a project stands and which step comes next. Writes nothing. |
 | `mibo-connect` | Approve a connection in the browser, store the key and a setup token, and send a connection check. |
+| `mibo-instrument` | Add or repair trace export in an agent's code, then confirm that a trace with message content arrived. |
 
 More skills ship in later releases.
 

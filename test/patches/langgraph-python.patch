@@ -1,0 +1,50 @@
+diff --git a/main.py b/main.py
+index ad67c76..03aea16 100644
+--- a/main.py
++++ b/main.py
+@@ -3,6 +3,23 @@ import os
+ from langchain_core.tools import tool
+ from langchain_openai import ChatOpenAI
+ from langgraph.prebuilt import create_react_agent
++from openinference.instrumentation.langchain import LangChainInstrumentor
++from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
++from opentelemetry.sdk.resources import Resource
++from opentelemetry.sdk.trace import TracerProvider
++from opentelemetry.sdk.trace.export import BatchSpanProcessor
++
++provider = TracerProvider(resource=Resource.create({"service.name": "langgraph-agent"}))
++provider.add_span_processor(
++    BatchSpanProcessor(
++        OTLPSpanExporter(
++            endpoint=os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces"),
++            headers={"x-api-key": os.environ["MIBO_API_KEY"]},
++            timeout=10,
++        )
++    )
++)
++LangChainInstrumentor().instrument(tracer_provider=provider)
+ 
+ 
+ @tool
+@@ -19,3 +36,5 @@ model = ChatOpenAI(
+ agent = create_react_agent(model, [get_order_status])
+ result = agent.invoke({"messages": [("user", "Where is order A-1001?")]})
+ print(result["messages"][-1].content)
++provider.force_flush()
++provider.shutdown()
+diff --git a/pyproject.toml b/pyproject.toml
+index 8c7e88d..507a568 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -2,4 +2,10 @@
+ name = "sample-langgraph-python"
+ version = "0.0.0"
+ requires-python = ">=3.10"
+-dependencies = ["langgraph==0.6.11", "langchain-openai==0.3.35"]
++dependencies = [
++    "langgraph==0.6.11",
++    "langchain-openai==0.3.35",
++    "openinference-instrumentation-langchain==0.1.89",
++    "opentelemetry-sdk==1.45.2",
++    "opentelemetry-exporter-otlp-proto-http==1.45.2",
++]

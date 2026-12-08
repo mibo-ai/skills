@@ -8,7 +8,8 @@
   "scripts": {
     "build": "node scripts/build-skills.mjs",
     "check": "node scripts/check-leaks.mjs --self-test && node scripts/check-leaks.mjs && node scripts/check-skills.mjs",
-    "test": "node --test test/helper.test.mjs test/check-skills.test.mjs",
-    "test:fixtures": "node test/run-samples.mjs"
+    "test": "node --test test/helper.test.mjs test/check-skills.test.mjs test/fake-otlp.test.mjs",
+    "test:fixtures": "node test/run-samples.mjs",
+    "test:instrumented": "node test/run-instrumented.mjs"
   }
 }

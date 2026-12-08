@@ -17,6 +17,9 @@ This repository is public. Nothing private may enter it: no private repository n
 - `test/fake-model/`: dependency-free OpenAI-compatible fake model server driven by a JSON scenario.
 - `test/samples/`: small uninstrumented agents, one per SDK. Each has its own README and lockfile.
 - `test/run-samples.mjs`: starts the fake model and runs every sample.
+- `test/fake-otlp/`: loopback stand-in for Mibo's trace intake. It decodes OTLP protobuf, OTLP JSON and the custom JSON body, with no dependencies.
+- `test/patches/<sample>.patch`: the reference patch for one sample. It applies the matching `mibo-instrument` reference.
+- `test/run-instrumented.mjs`: the L3 proof. Applies each patch to a copy of its sample, runs it and asserts the trace.
 
 ## Checks
 
@@ -25,6 +28,7 @@ This repository is public. Nothing private may enter it: no private repository n
 - `npm test`: helper tests against the fake Mibo API, and the check tests. Dependency-free and loopback only.
 - `npm run build`: copies the helper into each skill.
 - `npm run test:fixtures`: runs every sample against the fake model. Needs `uv` and `npm`. Model calls stay on loopback.
+- `npm run test:instrumented [sample ...]`: applies each reference patch and checks the exported trace for service name, message content and a tool step. Needs `uv`, `npm` and `git`. Exports stay on loopback. A patch's added dependencies and content-capture settings must also appear in its reference file.
 
 ## Skill and helper rules
 

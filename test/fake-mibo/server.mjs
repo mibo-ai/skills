@@ -28,6 +28,7 @@ export async function startFakeMibo(options = {}) {
     tokens: new Map(), // token -> { id, expiresAt, revoked }
     authorizations: new Map(), // deviceCode -> record
     agents: [],
+    traces: [],
     failNext: [], // { route, status, code, retryAfter }
     auto: null, // { afterPolls, outcome, ...approveOptions }
   };
@@ -47,6 +48,40 @@ export async function startFakeMibo(options = {}) {
     timestamp: new Date().toISOString(),
   });
 
+  // Offset cursors wrapped as opaque strings, with the route's limit rules.
+  function paginate(url, items, fallback, max = 100) {
+    const raw = url.searchParams.get('limit');
+    const limit = raw === null ? fallback : Number(raw);
+    if (!Number.isInteger(limit) || limit < 1 || limit > max) return { error: true };
+    let offset = 0;
+    const cursor = url.searchParams.get('cursor');
+    if (cursor !== null) {
+      const m = /^c(\d{1,6})$/.exec(Buffer.from(cursor, 'base64').toString('utf8'));
+      if (!m) return { error: true };
+      offset = Number(m[1]);
+    }
+    const slice = items.slice(offset, offset + limit);
+    const next = offset + limit < items.length ? Buffer.from(`c${offset + limit}`).toString('base64') : null;
+    return { items: slice, nextCursor: next };
+  }
+
+  // A stored trace for an agent, created when missing. Pass hidden: true for a trace without message content.
+  fake.addTrace = (serviceName, opts = {}) => {
+    let agent = fake.agents.find((x) => x.serviceName === serviceName);
+    if (!agent) {
+      agent = { id: `0193a8f2-0000-7000-8000-${hex(6)}`, serviceName, lastTraceAt: null };
+      fake.agents.push(agent);
+    }
+    const at = opts.receivedAt ?? new Date().toISOString();
+    agent.lastTraceAt = at;
+    if (opts.hidden) {
+      agent.hiddenCount = (agent.hiddenCount ?? 0) + 1;
+      agent.withoutContent = { lastAt: at, dialect: opts.dialect ?? 'otel_genai' };
+      return agent;
+    }
+    fake.traces.push({ id: `0193a8f2-0000-7000-8000-${hex(6)}`, platformId: agent.id, receivedAt: at, ...opts });
+    return agent;
+  };
   fake.addKey = (workspaceId = workspace.id, extra = {}) => {
     const key = `mibo_${hex(32)}`;
     fake.keys.set(key, { workspaceId, ...extra });
@@ -92,6 +127,7 @@ export async function startFakeMibo(options = {}) {
   }
 
   function route(req, body, url) {
+    fake.beforeRoute?.(req, url);
     const m = req.method;
     const p = url.pathname;
     const injected = fake.failNext.findIndex((f) => f.route === p);
@@ -213,24 +249,44 @@ export async function startFakeMibo(options = {}) {
         };
       }
       if (m === 'GET' && p === '/public/setup/agents') {
-        return {
-          status: 200,
-          body: envelope({
-            agents: fake.agents.map((a) => ({
-              id: a.id,
-              untrustedContent: { notice: NOTICE, truncated: false, name: a.serviceName, serviceName: a.serviceName, workflowId: null },
-              type: 'custom',
-              state: a.lastTraceAt ? 'receiving' : 'waiting',
-              archived: false,
-              lastTraceAt: a.lastTraceAt,
-              lastConnectionCheckAt: null,
-              activeTestCount: 0,
-              withoutContent: null,
-            })),
-            nextCursor: null,
-            truncated: false,
-          }),
-        };
+        const page = paginate(url, fake.agents.map((a) => ({
+          id: a.id,
+          untrustedContent: { notice: NOTICE, truncated: false, name: a.serviceName, serviceName: a.serviceName, workflowId: null },
+          type: 'custom',
+          state: a.lastTraceAt ? 'receiving' : 'waiting',
+          archived: false,
+          lastTraceAt: a.lastTraceAt,
+          lastConnectionCheckAt: null,
+          activeTestCount: 0,
+          withoutContent: a.withoutContent ?? null,
+        })), 100);
+        if (page.error) return { status: 400, body: failure('VALIDATION_ERROR') };
+        return { status: 200, body: envelope({ agents: page.items, nextCursor: page.nextCursor, truncated: false }) };
+      }
+      if (m === 'GET' && p === '/public/setup/traces') {
+        const platformId = url.searchParams.get('platformId');
+        const agent = platformId ? fake.agents.find((a) => a.id === platformId) : null;
+        if (platformId && !agent) return { status: 404, body: failure('PLATFORM_NOT_FOUND') };
+        const start = url.searchParams.get('startDate');
+        const none = url.searchParams.get('content') === 'none';
+        const rows = fake.traces
+          .filter((x) => !platformId || x.platformId === platformId)
+          .filter((x) => !start || Date.parse(x.receivedAt) >= Date.parse(start))
+          .sort((a, b) => Date.parse(b.receivedAt) - Date.parse(a.receivedAt))
+          .map((x) => ({
+            id: x.id,
+            platformId: x.platformId,
+            receivedAt: x.receivedAt,
+            verdict: x.verdict ?? 'not_checked',
+            evaluationSkipReason: null,
+            guidance: null,
+            hasToolCalls: x.hasToolCalls ?? false,
+            untrustedContent: { notice: NOTICE, truncated: false, externalId: x.externalId ?? x.id, ...(none ? {} : { title: x.title ?? 'untitled' }), environment: x.environment ?? null },
+          }));
+        const page = paginate(url, rows, 20, 50);
+        if (page.error) return { status: 400, body: failure('VALIDATION_ERROR') };
+        const hidden = (platformId ? [agent] : fake.agents).reduce((n, a) => n + (a.hiddenCount ?? 0), 0);
+        return { status: 200, body: envelope({ traces: page.items, total: rows.length, hiddenWithoutContent: hidden, nextCursor: page.nextCursor, truncated: false }) };
       }
     }
     return { status: 404, body: failure('NOT_FOUND') };
