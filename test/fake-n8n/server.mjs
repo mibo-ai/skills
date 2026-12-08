@@ -4,7 +4,11 @@
 import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 
-const KNOWN_SETTINGS = new Set(['executionOrder', 'saveDataErrorExecution', 'saveDataSuccessExecution', 'saveManualExecutions', 'saveExecutionProgress', 'executionTimeout', 'errorWorkflow', 'timezone', 'callerPolicy', 'callerIds', 'timeSavedPerExecution', 'availableInMCP']);
+// The fake keeps its own copy of what n8n accepts, so a helper drifting from n8n fails a test.
+const NODE_KEYS = new Set(['id', 'name', 'type', 'typeVersion', 'position', 'parameters', 'credentials', 'onError', 'disabled', 'notes', 'notesInFlow', 'webhookId', 'retryOnFail', 'maxTries', 'waitBetweenTries', 'alwaysOutputData', 'executeOnce', 'continueOnFail']);
+const TOP_KEYS = new Set(['name', 'nodes', 'connections', 'settings', 'staticData']);
+const CREDENTIAL_DATA_KEYS = new Set(['apiKey', 'miboUrl', 'n8nApiKey', 'n8nBaseUrl']);
+const KNOWN_SETTINGS = new Set(['timeSavedMode', 'redactionPolicy', 'customTelemetryTags', 'executionOrder', 'saveDataErrorExecution', 'saveDataSuccessExecution', 'saveManualExecutions', 'saveExecutionProgress', 'executionTimeout', 'errorWorkflow', 'timezone', 'callerPolicy', 'callerIds', 'timeSavedPerExecution', 'availableInMCP']);
 
 export async function startFakeN8n(options = {}) {
   const apiKey = options.apiKey ?? `n8n_api_${randomBytes(16).toString('hex')}`;
@@ -16,6 +20,7 @@ export async function startFakeN8n(options = {}) {
     credentials: new Map(),
     redirectTo: options.redirectTo ?? null,
     failPut: false,
+    putAppliesThenFails: false, // a PUT that n8n applies before the connection drops
   };
   const version = () => randomBytes(8).toString('hex');
   fake.addWorkflow = (wf) => {
@@ -61,14 +66,23 @@ export async function startFakeN8n(options = {}) {
         const w = fake.workflows.get(wf[1]);
         if (!w) return json(res, 404, { message: 'Not found' });
         if (fake.failPut) return json(res, 500, { message: 'boom' });
-        const extra = Object.keys(body?.settings ?? {}).filter((k) => !KNOWN_SETTINGS.has(k));
-        if (extra.length || !body?.name || !Array.isArray(body.nodes) || !body.connections) return json(res, 400, { message: `request/body/settings must NOT have additional properties: ${extra.join(',')}` });
-        Object.assign(w, { name: body.name, nodes: body.nodes, connections: body.connections, settings: body.settings, versionId: version() });
+        const dropAfter = fake.putAppliesThenFails;
+        const extra = [
+          ...Object.keys(body ?? {}).filter((k) => !TOP_KEYS.has(k)),
+          ...Object.keys(body?.settings ?? {}).filter((k) => !KNOWN_SETTINGS.has(k)),
+          ...(body?.nodes ?? []).flatMap((n) => Object.keys(n).filter((k) => !NODE_KEYS.has(k))),
+        ];
+        if (extra.length || !body?.name || !Array.isArray(body.nodes) || !body.connections) return json(res, 400, { message: `request/body must NOT have additional properties: ${extra.join(',')}` });
+        Object.assign(w, { name: body.name, nodes: body.nodes, connections: body.connections, versionId: version() });
+        w.settings = { ...w.settings, ...body.settings };
+        if (dropAfter) return res.destroy();
         return json(res, 200, w);
       }
       if (url.pathname === '/api/v1/credentials' && req.method === 'POST') {
         if (need('credential:create')) return;
         if (!body?.name || !body.type || typeof body.data !== 'object') return json(res, 400, { message: 'bad credential' });
+        const bad = [...Object.keys(body).filter((k) => !['name', 'type', 'data'].includes(k)), ...Object.keys(body.data).filter((k) => !CREDENTIAL_DATA_KEYS.has(k))];
+        if (bad.length) return json(res, 400, { message: `request/body must NOT have additional properties: ${bad.join(',')}` });
         const id = randomBytes(8).toString('hex');
         fake.credentials.set(id, { id, name: body.name, type: body.type, data: body.data });
         return json(res, 200, { id, name: body.name, type: body.type });

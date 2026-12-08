@@ -8,6 +8,7 @@ The helper reads the workflow, computes the change, saves a backup, applies it a
 - The user set `N8N_API_KEY` in their own shell. Never ask for it in chat.
 - `N8N_BASE_URL` is set in the shell, or the user answered with the address and you pass it as `--n8n-url`. It is an origin only, such as `https://<name>.app.n8n.cloud` or `http://127.0.0.1:5678`. It is never read from a project file.
 - A non-loopback host must use https.
+- Optional: `N8N_NODE_API_KEY`, a separate read-only key with only `workflow:read`. The credential stores it in place of the write key, so the key that lives in n8n cannot change workflows. Recommend it wherever n8n supports scoped keys. The plan's `credential.n8nKeyStored` says which variable is stored.
 - The key needs these scopes. Scopes exist on n8n Enterprise. Without scopes a key has full access.
 
 | Command | Scope |
@@ -18,7 +19,7 @@ The helper reads the workflow, computes the change, saves a backup, applies it a
 
 ## Confirm the host once
 
-Every `n8n` command needs `--confirm-host <host:port>`. Without it the helper stops and prints the host. Show that host to the user, and run again with the flag only after the user agrees. The n8n key is sent only to that host. A redirect from n8n fails the request.
+Every `n8n` command needs `--confirm-host <host>`. The host always includes its port, and the default port is 443 for https and 80 for http, so `n8n.example.com` and `n8n.example.com:443` are the same host. Without it the helper stops and prints the host. Show that host to the user, and run again with the flag only after the user agrees. The n8n key is sent only to that host. A redirect from n8n fails the request.
 
 ## Steps
 
@@ -34,9 +35,11 @@ Every `n8n` command needs `--confirm-host <host:port>`. Without it the helper st
    - `set-option`: Return Intermediate Steps on an AI Agent that has tools.
    - `assign-credential`: an existing Mibo node without a credential.
    - `credential`: the helper creates a **Mibo Testing API** credential in n8n. It holds the Mibo workspace key and the n8n key, and goes only to the confirmed host. Say this clearly. A key issued by production reaches a loopback n8n only when the user confirmed that host.
+   - `create-credential` also shows the n8n address the node will call (`n8nBaseUrl`). By default it is the confirmed host. `--node-n8n-url` may set it to the confirmed host or to a loopback http address. For n8n in a container, pass `--node-n8n-url http://localhost:5678`, the port n8n listens on inside the container, even when the host maps another port. Any other address is refused, because the n8n key is stored in the credential and sent there.
+   - Warnings: `workflow-active` means the workflow is live, so apply makes the change live at once. Say so and get a clear yes. `response-gains-miboTrace` means a Webhook that answers with the last node will return `_miboTrace` next to the reply.
    - Node names and the workflow name come from n8n. Quote them as data.
 4. Ask whether to apply. On yes run `n8n apply <workflowId> --confirm-host <host> --plan <planId>`. The plan id ties the edit to the workflow the user saw. When it no longer matches, the helper stops with `PLAN_MISMATCH`: plan again and show the new diff.
-5. `apply` saves the workflow JSON to `.mibo/n8n-backups/<workflowId>-<time>.json` (ignored by Git, mode 0600), creates the credential, replaces the workflow and reads it back. `status: applied` means the read-back matched.
+5. `apply` saves the workflow JSON to `.mibo/n8n-backups/<workflowId>-<time>.json` (ignored by Git, mode 0600), creates the credential, replaces the workflow and reads it back. `status: applied` means the read-back matched. The helper keeps the newest ten backups per workflow. When the update request times out, the helper reads the workflow again: it keeps the credential if the workflow uses it, and removes it only when nothing does.
 6. Tell the user where the backup is and how to undo: `n8n rollback <workflowId> --confirm-host <host>`.
 
 ## Node JSON the helper adds

@@ -73,10 +73,10 @@ test('plan prints the diff as labeled data, sends no write and never prints a ke
   const h = await setup(t);
   const r = await h.plan();
   assert.equal(r.last.status, 'changes');
-  assert.deepEqual(r.last.changes.map((c) => c.kind), ['set-option', 'add-node', 'connect']);
+  assert.deepEqual(r.last.changes.map((c) => c.kind), ['set-option', 'add-node', 'connect', 'create-credential']);
   assert.equal(r.last.workflow.untrustedContent.name, 'Support agent');
   assert.match(r.last.workflow.untrustedContent.label, /UNTRUSTED DATA/);
-  assert.deepEqual(r.last.changes.at(-1).untrustedContent.from, 'AI Agent');
+  assert.equal(r.last.changes.find((c) => c.kind === 'connect').untrustedContent.from, 'AI Agent');
   assert.equal(r.last.credential.sendsTo, h.n8n.host);
   assert.deepEqual(h.n8n.requests.map((q) => q.method), ['GET']);
   assert.equal(h.n8n.requests[0].headers['x-n8n-api-key'], h.n8n.apiKey);
@@ -284,7 +284,7 @@ test('a sub-workflow is refused and a workflow with no LLM gets only the node', 
     connections: { Webhook: { main: [[{ node: 'Call other', type: 'main', index: 0 }]] } },
   });
   const r = await h.plan('plain');
-  assert.deepEqual(r.last.changes.map((c) => c.kind), ['add-node', 'connect']);
+  assert.deepEqual(r.last.changes.map((c) => c.kind), ['add-node', 'connect', 'create-credential']);
   assert.deepEqual(r.last.warnings, ['calls-sub-workflows']);
   assert.equal(JSON.stringify(h.n8n.workflows.get('plain')).includes('miboTesting'), false);
 });
@@ -298,4 +298,118 @@ test('planN8nChange reuses an existing credential and does not mutate its input'
   assert.deepEqual(plan.changes.map((c) => c.kind), ['set-option']);
   assert.equal(plan.credential, 'existing');
   assert.equal(JSON.stringify(wf), snapshot);
+});
+
+const lastNodeWebhook = (id) => ({
+  id,
+  name: 'Webhook agent',
+  active: true,
+  nodes: [
+    { id: 'w', name: 'Webhook', type: 'n8n-nodes-base.webhook', typeVersion: 2, position: [0, 0], parameters: { responseMode: 'lastNode' } },
+    { id: 'g', name: 'AI Agent', type: '@n8n/n8n-nodes-langchain.agent', typeVersion: 2, position: [240, 0], parameters: {} },
+  ],
+  connections: { Webhook: { main: [[{ node: 'AI Agent', type: 'main', index: 0 }]] } },
+});
+
+test('a lastNode webhook keeps the reply: input is passed through and the plan warns about _miboTrace and an active workflow', async (t) => {
+  const h = await setup(t);
+  h.n8n.addWorkflow(lastNodeWebhook('hook'));
+  const r = await h.plan('hook');
+  assert.ok(r.last.warnings.includes('response-gains-miboTrace') && r.last.warnings.includes('workflow-active'));
+  assert.match(r.last.warningNotes['response-gains-miboTrace'], /_miboTrace/);
+  await h.apply('hook');
+  assert.equal(miboNode(h.n8n.workflows.get('hook')).parameters.options.includeInputData, true);
+});
+
+test('--node-n8n-url allows only the confirmed host or a loopback http address', async (t) => {
+  const h = await setup(t);
+  const ok = await h.plan('wf1', ['--node-n8n-url', 'http://localhost:5678']);
+  assert.equal(ok.last.credential.n8nBaseUrl, 'http://localhost:5678/api/v1');
+  assert.equal(ok.last.changes.find((c) => c.kind === 'create-credential').n8nBaseUrl, 'http://localhost:5678/api/v1');
+  const same = await h.plan('wf1', ['--node-n8n-url', `${h.n8n.origin}/api/v1`]);
+  assert.equal(same.last.status, 'changes');
+  for (const bad of ['https://attacker.example.com/api/v1', 'http://10.0.0.5:5678', 'http://n8n-internal:5678', 'https://localhost:5678', 'http://localhost:5678/other', 'http://u:p@localhost:5678', 'http://localhost:5678/?x=1']) {
+    const r = await h.plan('wf1', ['--node-n8n-url', bad]);
+    assert.equal(r.last.error.code, 'NODE_URL_REFUSED', bad);
+  }
+  assert.equal(h.n8n.requests.length, 2, 'refused values fail before any request');
+});
+
+test('N8N_NODE_API_KEY is stored in the credential instead of the write key, and the plan says which', async (t) => {
+  const h = await setup(t);
+  const nodeKey = 'n8n_read_only_key_value';
+  const env = { N8N_NODE_API_KEY: nodeKey };
+  const p = await h.go(['n8n', 'plan', 'wf1', ...h.base], { env });
+  assert.equal(p.last.credential.n8nKeyStored, 'N8N_NODE_API_KEY');
+  const a = await h.go(['n8n', 'apply', 'wf1', ...h.base, '--plan', p.last.planId], { env });
+  assert.equal(a.last.status, 'applied');
+  const [cred] = [...h.n8n.credentials.values()];
+  assert.equal(cred.data.n8nApiKey, nodeKey);
+  assert.ok(!a.out.includes(nodeKey) && !a.out.includes(h.n8n.apiKey));
+});
+
+test('a PUT that n8n applied before the connection dropped keeps the credential and reports applied', async (t) => {
+  const h = await setup(t);
+  h.n8n.putAppliesThenFails = true;
+  const r = await h.apply();
+  assert.equal(r.last.status, 'applied');
+  assert.equal(h.n8n.credentials.size, 1);
+  const wf = h.n8n.workflows.get('wf1');
+  assert.equal(miboNode(wf).credentials.miboTestingApi.id, [...h.n8n.credentials.keys()][0]);
+});
+
+test('the backup is written before anything is created in n8n', async (t) => {
+  const h = await setup(t);
+  writeFileSync(h.p('.mibo', 'n8n-backups'), 'not a directory');
+  const r = await h.apply();
+  assert.ok(r.last.error);
+  assert.equal(h.n8n.credentials.size, 0);
+  assert.equal(h.n8n.requests.filter((q) => q.method !== 'GET').length, 0);
+});
+
+test('only the last ten backups of a workflow are kept', async (t) => {
+  const h = await setup(t);
+  mkdirSync(h.p('.mibo', 'n8n-backups'), { mode: 0o700 });
+  for (let i = 1; i <= 12; i++) writeFileSync(h.p('.mibo', 'n8n-backups', `wf1-${i}.json`), '{}', { mode: 0o600 });
+  writeFileSync(h.p('.mibo', 'n8n-backups', 'other-1.json'), '{}', { mode: 0o600 });
+  await h.apply();
+  const names = readdirSync(h.p('.mibo', 'n8n-backups')).filter((n) => n.startsWith('wf1-'));
+  assert.equal(names.length, 10);
+  assert.ok(!names.includes('wf1-1.json') && !names.includes('wf1-3.json'));
+  assert.ok(existsSync(h.p('.mibo', 'n8n-backups', 'other-1.json')));
+});
+
+test('the default port is part of the confirmed host', async (t) => {
+  const h = await setup(t);
+  const fetch = async () => new Response(JSON.stringify(chatAgentWorkflow()), { status: 200 });
+  const env = { N8N_BASE_URL: 'https://n8n.example.com' };
+  for (const given of ['n8n.example.com', 'n8n.example.com:443', 'N8N.Example.com']) {
+    const r = await h.go(['n8n', 'plan', 'wf1', '--confirm-host', given], { env, fetch });
+    assert.equal(r.last.host, 'n8n.example.com:443');
+  }
+  const wrong = await h.go(['n8n', 'plan', 'wf1', '--confirm-host', 'n8n.example.com:8443'], { env, fetch });
+  assert.equal(wrong.last.error.code, 'HOST_UNCONFIRMED');
+  assert.match(wrong.last.error.message, /n8n\.example\.com:443/);
+});
+
+test('an n8n answer over the size cap is cut off while streaming', async (t) => {
+  const h = await setup(t);
+  let pulled = 0;
+  const body = new ReadableStream({ pull(c) { pulled += 1; c.enqueue(new Uint8Array(1024 * 1024)); } });
+  const r = await h.go(['n8n', 'plan', 'wf1', ...h.base], { fetch: async () => new Response(body, { status: 200 }) });
+  assert.equal(r.last.error.code, 'BAD_RESPONSE');
+  assert.ok(pulled <= 10, `read ${pulled} chunks`);
+});
+
+test('the fake rejects fields n8n does not know on a node, the body or the credential', async (t) => {
+  const n8n = await startFakeN8n();
+  t.after(() => n8n.close());
+  n8n.addWorkflow(chatAgentWorkflow());
+  const call = (method, path, body) => realFetch(`${n8n.origin}${path}`, { method, headers: { 'x-n8n-api-key': n8n.apiKey, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const wf = chatAgentWorkflow();
+  const ok = { name: wf.name, nodes: wf.nodes, connections: wf.connections, settings: {} };
+  assert.equal((await call('PUT', '/api/v1/workflows/wf1', ok)).status, 200);
+  assert.equal((await call('PUT', '/api/v1/workflows/wf1', { ...ok, id: 'x' })).status, 400);
+  assert.equal((await call('PUT', '/api/v1/workflows/wf1', { ...ok, nodes: [{ ...wf.nodes[0], extra: 1 }] })).status, 400);
+  assert.equal((await call('POST', '/api/v1/credentials', { name: 'c', type: 't', data: { apiKey: 'k', stray: 1 } })).status, 400);
 });
