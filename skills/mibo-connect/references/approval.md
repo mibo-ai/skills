@@ -27,6 +27,7 @@ Run `confirm yes` or `confirm no` only after the user answers in this conversati
 
 - `confirm yes` checks that Git still ignores `.env` and `.mibo/`, writes `MIBO_API_KEY` to `.env` and moves the token to `.mibo/setup-token.json`. The result is `connected`.
 - `confirm no` revokes the setup token and deletes `pending.json`. When a key was issued, it stays active until the user revokes it in Settings, API keys. Pass that on from `keyNote`.
+- `confirm` with no answer, and `doctor`, show the pending workspace and masked email again as labeled data. They write nothing.
 - After 10 minutes the next helper command revokes the pending token and deletes the file. Then run `login` again.
 
 ## Key outcomes
@@ -55,7 +56,7 @@ When `startOver` is true, tell the user the approval ended and offer to run `log
 | `FILE_MODE_TOO_OPEN` or `FILE_INVALID` | A file in `.mibo/` is readable by other users or has unexpected content, so someone may have planted it. Ask the user to delete that file, then run again. Never repair it. |
 | `MIBO_TRACKED` | Git tracks a file under `.mibo/`. The user removes it from Git. |
 | `KEY_ORIGIN_MISMATCH` | The key in `.env` has no recorded origin or came from another Mibo origin. Run `login --new-key --force`. |
-| `PENDING_EXISTS` | A login awaits an answer. Show it to the user, then confirm. |
+| `PENDING_EXISTS` | A login awaits an answer. Run `confirm` with no answer to see its workspace and masked email as labeled data, show them to the user, then run `confirm yes` or `confirm no` on the user's answer. |
 | `PENDING_EXPIRED` | The 10 minutes passed. The token was revoked. Run `login` again. |
 | `ORIGIN_MISMATCH` | The stored credentials came from another Mibo origin. Run `login --force`. |
 | `WORKSPACE_MISMATCH` | The key in `.env` belongs to another workspace than the setup token. Offer `login --new-key --force`. |
