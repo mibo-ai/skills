@@ -1,0 +1,55 @@
+diff --git a/main.py b/main.py
+index 4899501..73bc7fe 100644
+--- a/main.py
++++ b/main.py
+@@ -2,6 +2,25 @@ import json
+ import os
+ 
+ from openai import OpenAI
++from openinference.instrumentation.openai import OpenAIInstrumentor
++from opentelemetry import trace
++from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
++from opentelemetry.sdk.resources import Resource
++from opentelemetry.sdk.trace import TracerProvider
++from opentelemetry.sdk.trace.export import BatchSpanProcessor
++
++provider = TracerProvider(resource=Resource.create({"service.name": "openinference-agent"}))
++provider.add_span_processor(
++    BatchSpanProcessor(
++        OTLPSpanExporter(
++            endpoint=os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces"),
++            headers={"x-api-key": os.environ["MIBO_API_KEY"]},
++            timeout=10,
++        )
++    )
++)
++trace.set_tracer_provider(provider)
++OpenAIInstrumentor().instrument(tracer_provider=provider)
+ 
+ client = OpenAI(base_url=os.environ["OPENAI_BASE_URL"], api_key=os.environ["OPENAI_API_KEY"])
+ 
+@@ -39,4 +58,8 @@ def main() -> None:
+             messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+ 
+ 
+-main()
++try:
++    with trace.get_tracer(__name__).start_as_current_span("agent_request"):
++        main()
++finally:
++    provider.shutdown()
+diff --git a/pyproject.toml b/pyproject.toml
+index b03bb0c..51ab850 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -2,4 +2,9 @@
+ name = "sample-openinference-python"
+ version = "0.0.0"
+ requires-python = ">=3.10"
+-dependencies = ["openai==2.8.0"]
++dependencies = [
++    "openai==2.8.0",
++    "openinference-instrumentation-openai==0.1.78",
++    "opentelemetry-exporter-otlp-proto-http==1.45.2",
++    "opentelemetry-sdk==1.45.2",
++]

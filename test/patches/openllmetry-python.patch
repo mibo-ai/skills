@@ -1,0 +1,50 @@
+diff --git a/main.py b/main.py
+index 4899501..f64fa5f 100644
+--- a/main.py
++++ b/main.py
+@@ -2,6 +2,17 @@ import json
+ import os
+ 
+ from openai import OpenAI
++from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
++from traceloop.sdk import Traceloop
++from traceloop.sdk.decorators import tool, workflow
++
++Traceloop.init(
++    app_name="openllmetry-agent",
++    exporter=OTLPSpanExporter(
++        endpoint=os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces"),
++        headers={"x-api-key": os.environ["MIBO_API_KEY"]},
++    ),
++)
+ 
+ client = OpenAI(base_url=os.environ["OPENAI_BASE_URL"], api_key=os.environ["OPENAI_API_KEY"])
+ 
+@@ -21,10 +32,12 @@ TOOLS = [
+ ]
+ 
+ 
++@tool(name="get_order_status")
+ def get_order_status(order_id: str) -> str:
+     return json.dumps({"order_id": order_id, "status": "shipped"})
+ 
+ 
++@workflow(name="order_agent")
+ def main() -> None:
+     messages: list[dict[str, object]] = [{"role": "user", "content": "Where is order A-1001?"}]
+     while True:
+diff --git a/pyproject.toml b/pyproject.toml
+index 53460ee..940f203 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -2,4 +2,9 @@
+ name = "sample-openllmetry-python"
+ version = "0.0.0"
+ requires-python = ">=3.10"
+-dependencies = ["openai==1.109.1"]
++dependencies = [
++    "openai==1.109.1",
++    "opentelemetry-exporter-otlp-proto-http==1.45.2",
++    "opentelemetry-sdk==1.45.2",
++    "traceloop-sdk==0.63.1",
++]

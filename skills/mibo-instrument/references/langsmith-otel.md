@@ -1,6 +1,6 @@
 # LangSmith OpenTelemetry export
 
-Route: the LangSmith Python SDK exports LangChain and LangGraph runs as OpenTelemetry spans. Long form: https://docs.mibo-ai.com/quickstarts/langsmith-otel/ . Not proven by a local sample. Mibo's own checks used `langsmith[otel]` 0.14.17 with LangGraph 1.2. No LangSmith account or key is needed in `otel` mode.
+Route: the LangSmith Python SDK exports LangChain and LangGraph runs as OpenTelemetry spans. Long form: https://docs.mibo-ai.com/quickstarts/langsmith-otel/ . Proven locally against a LangGraph sample, with no LangSmith key and no call to LangSmith's servers. Mibo's own checks used `langsmith[otel]` 0.14.17 with LangGraph 1.2.
 
 ## Dependencies
 
@@ -10,7 +10,27 @@ uv add "langsmith[otel]==0.14.17" opentelemetry-sdk==1.45.2 opentelemetry-export
 
 ## Minimal diff
 
-Register the tracer provider with the Mibo exporter before any LangChain component is created, as in [langgraph](langgraph.md) but without the instrumentor, and call `trace.set_tracer_provider(provider)`.
+Register the tracer provider with the Mibo exporter before any LangChain component is created, and call `trace.set_tracer_provider(provider)`. There is no instrumentor to add.
+
+```python
+from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+provider = TracerProvider(resource=Resource.create({"service.name": "<confirmed-service-name>"}))
+provider.add_span_processor(
+    BatchSpanProcessor(
+        OTLPSpanExporter(
+            endpoint=os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces"),
+            headers={"x-api-key": os.environ["MIBO_API_KEY"]},
+            timeout=10,
+        )
+    )
+)
+trace.set_tracer_provider(provider)
+```
 
 Flush LangSmith's client first, then the provider, because LangSmith hands spans to OpenTelemetry from a background queue:
 
@@ -37,7 +57,7 @@ LangSmith's own `OTEL_EXPORTER_OTLP_ENDPOINT` expects a base URL. Pass the Mibo 
 
 ## Content capture
 
-Remove `LANGSMITH_HIDE_INPUTS` and `LANGSMITH_HIDE_OUTPUTS` when they are true. Mibo reads `gen_ai.prompt` and `gen_ai.completion`, including LangChain message JSON.
+Remove `LANGSMITH_HIDE_INPUTS` and `LANGSMITH_HIDE_OUTPUTS` when they are true. The sample test proves that setting both to true leaves the trace without content. Mibo reads `gen_ai.prompt` and `gen_ai.completion`, including LangChain message JSON.
 
 ## Service name
 

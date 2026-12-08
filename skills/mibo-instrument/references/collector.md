@@ -1,17 +1,27 @@
 # OpenTelemetry Collector fan-out
 
-Route: traces already flow through a Collector to another backend. Add a second pipeline that copies them to Mibo. Long form: https://docs.mibo-ai.com/quickstarts/collector-fan-out/ . Not proven by a local sample. The YAML follows the docs and has not been run here.
+Route: traces already flow through a Collector to another backend. Add a second pipeline that copies them to Mibo. Long form: https://docs.mibo-ai.com/quickstarts/collector-fan-out/ . Proven locally: a sample agent exports to a Collector 0.165 container that runs this exact YAML, and both backends receive the trace. Only the addresses were replaced with loopback ones.
 
 ## Minimal diff
 
-Add an exporter, a batch processor and a pipeline. Leave the existing exporter and pipeline as they are. `otlp_http/existing` stands for the current exporter.
+The YAML shows the whole file so the pipelines are clear. Add the `batch/mibo` processor, the `otlp_http/mibo` exporter and the `traces/mibo` pipeline. Leave everything else as it is. `otlp_http/existing` stands for the current exporter, and the receiver stands for the current one.
 
 ```yaml
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
 processors:
+  batch: {}
   batch/mibo:
     send_batch_size: 20
     send_batch_max_size: 20
 exporters:
+  otlp_http/existing:
+    endpoint: <YOUR_EXISTING_BACKEND_ENDPOINT>
   otlp_http/mibo:
     traces_endpoint: https://api.mibo-ai.com/public/traces
     headers:
@@ -20,6 +30,10 @@ exporters:
     compression: gzip
 service:
   pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_http/existing]
     traces/mibo:
       receivers: [otlp]
       processors: [batch/mibo]
@@ -30,8 +44,9 @@ service:
 - Reuse the receiver name the existing pipeline uses.
 - `traces_endpoint` is used as written. With `endpoint` instead, give the base URL `https://api.mibo-ai.com`.
 - Never use the gRPC `otlp` exporter for Mibo. Collector 0.144 and later call the HTTP exporter `otlp_http`. Older ones call it `otlphttp`.
-- The key comes from the Collector's own environment as `MIBO_API_KEY`. Do not write it into the file.
+- The key comes from the Collector's own environment as `MIBO_API_KEY`. Do not write it into the file. The agent's own export to the Collector carries no Mibo key.
 - A request over 10 MB is rejected, so keep the batch small.
+- Restart the Collector after the edit.
 
 ## Service name
 

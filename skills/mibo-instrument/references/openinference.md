@@ -1,10 +1,46 @@
 # OpenInference, generic
 
-Route: any app that already emits OpenInference spans, or that uses an OpenInference instrumentor other than LangChain and OpenAI Node. Long form: https://docs.mibo-ai.com/quickstarts/openinference/ . Not proven by a local sample. The LangChain and OpenAI Node instrumentors are, see [langgraph](langgraph.md) and [openai-node](openai-node.md).
+Route: any app that already emits OpenInference spans, or that uses an OpenInference instrumentor other than LangChain and OpenAI Node. Long form: https://docs.mibo-ai.com/quickstarts/openinference/ . Proven locally against a sample agent that uses the OpenInference OpenAI instrumentor for Python. The LangChain and OpenAI Node instrumentors have their own references, [langgraph](langgraph.md) and [openai-node](openai-node.md).
 
 ## What to change
 
 Nothing about the instrumentation. Add the Mibo exporter to the provider that the instrumentor uses, as in [otlp-generic](otlp-generic.md). Keep an existing exporter.
+
+## Dependencies
+
+For the OpenAI Python instrumentor:
+
+```sh
+uv add openinference-instrumentation-openai==0.1.78 opentelemetry-sdk==1.45.2 opentelemetry-exporter-otlp-proto-http==1.45.2
+```
+
+Version 0.1.78 instruments `openai` 2.8.0 and later, and does nothing on older clients without raising an error. Check the project's `openai` version first. An older client needs an older instrumentor, so confirm with a trace. Other OpenInference instrumentors use the same exporter code.
+
+## Minimal diff
+
+```python
+from openinference.instrumentation.openai import OpenAIInstrumentor
+from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+provider = TracerProvider(resource=Resource.create({"service.name": "<confirmed-service-name>"}))
+provider.add_span_processor(
+    BatchSpanProcessor(
+        OTLPSpanExporter(
+            endpoint=os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces"),
+            headers={"x-api-key": os.environ["MIBO_API_KEY"]},
+            timeout=10,
+        )
+    )
+)
+trace.set_tracer_provider(provider)
+OpenAIInstrumentor().instrument(tracer_provider=provider)
+```
+
+Wrap one request in a root span and call `provider.shutdown()` in a `finally` block, as in [openai-python](openai-python.md).
 
 ## What Mibo reads
 
@@ -17,7 +53,7 @@ Nothing about the instrumentation. Add the Mibo exporter to the provider that th
 
 ## Content capture
 
-Search for `OPENINFERENCE_HIDE_INPUTS`, `OPENINFERENCE_HIDE_OUTPUTS`, `OPENINFERENCE_HIDE_INPUT_MESSAGES`, `OPENINFERENCE_HIDE_OUTPUT_MESSAGES` and a `TraceConfig` with hide options. A hidden field is sent as `__REDACTED__`, which Mibo treats as no content.
+Search for `OPENINFERENCE_HIDE_INPUTS`, `OPENINFERENCE_HIDE_OUTPUTS`, `OPENINFERENCE_HIDE_INPUT_MESSAGES`, `OPENINFERENCE_HIDE_OUTPUT_MESSAGES` and a `TraceConfig` with hide options. A hidden field is sent as `__REDACTED__`, which Mibo treats as no content. The sample test proves that setting `OPENINFERENCE_HIDE_INPUTS=true` and `OPENINFERENCE_HIDE_OUTPUTS=true` leaves the trace without content.
 
 ## Known gaps
 

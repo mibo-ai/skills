@@ -1,0 +1,58 @@
+diff --git a/main.py b/main.py
+index ad67c76..2cbf374 100644
+--- a/main.py
++++ b/main.py
+@@ -3,6 +3,24 @@ import os
+ from langchain_core.tools import tool
+ from langchain_openai import ChatOpenAI
+ from langgraph.prebuilt import create_react_agent
++from langsmith.run_trees import get_cached_client
++from opentelemetry import trace
++from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
++from opentelemetry.sdk.resources import Resource
++from opentelemetry.sdk.trace import TracerProvider
++from opentelemetry.sdk.trace.export import BatchSpanProcessor
++
++provider = TracerProvider(resource=Resource.create({"service.name": "langsmith-agent"}))
++provider.add_span_processor(
++    BatchSpanProcessor(
++        OTLPSpanExporter(
++            endpoint=os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces"),
++            headers={"x-api-key": os.environ["MIBO_API_KEY"]},
++            timeout=10,
++        )
++    )
++)
++trace.set_tracer_provider(provider)
+ 
+ 
+ @tool
+@@ -17,5 +35,10 @@ model = ChatOpenAI(
+     api_key=os.environ["OPENAI_API_KEY"],
+ )
+ agent = create_react_agent(model, [get_order_status])
+-result = agent.invoke({"messages": [("user", "Where is order A-1001?")]})
+-print(result["messages"][-1].content)
++try:
++    result = agent.invoke({"messages": [("user", "Where is order A-1001?")]})
++    print(result["messages"][-1].content)
++finally:
++    get_cached_client().flush()
++    provider.force_flush()
++    provider.shutdown()
+diff --git a/pyproject.toml b/pyproject.toml
+index 7511af2..24bd2d6 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -2,4 +2,10 @@
+ name = "sample-langsmith-python"
+ version = "0.0.0"
+ requires-python = ">=3.10"
+-dependencies = ["langgraph==0.6.11", "langchain-openai==0.3.35"]
++dependencies = [
++    "langgraph==0.6.11",
++    "langchain-openai==0.3.35",
++    "langsmith[otel]==0.14.17",
++    "opentelemetry-sdk==1.45.2",
++    "opentelemetry-exporter-otlp-proto-http==1.45.2",
++]
