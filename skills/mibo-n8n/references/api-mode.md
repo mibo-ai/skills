@@ -1,0 +1,70 @@
+# API mode
+
+The helper reads the workflow, computes the change, saves a backup, applies it and verifies. It changes only the workflow the user names.
+
+## Prerequisites
+
+- The user installed the Mibo Testing node in the n8n editor ([routes](routes.md)). The helper never installs it.
+- The user set `N8N_API_KEY` in their own shell. Never ask for it in chat.
+- `N8N_BASE_URL` is set in the shell, or the user answered with the address and you pass it as `--n8n-url`. It is an origin only, such as `https://<name>.app.n8n.cloud` or `http://127.0.0.1:5678`. It is never read from a project file.
+- A non-loopback host must use https.
+- The key needs these scopes. Scopes exist on n8n Enterprise. Without scopes a key has full access.
+
+| Command | Scope |
+| --- | --- |
+| `plan`, `verify` | `workflow:read` |
+| `apply`, `rollback` | `workflow:read`, `workflow:update`, `credential:create` |
+| `rollback --delete-credential`, and the cleanup after a failed `apply` | `credential:delete` |
+
+## Confirm the host once
+
+Every `n8n` command needs `--confirm-host <host:port>`. Without it the helper stops and prints the host. Show that host to the user, and run again with the flag only after the user agrees. The n8n key is sent only to that host. A redirect from n8n fails the request.
+
+## Steps
+
+1. `n8n plan <workflowId> --confirm-host <host>`. The workflow ID is the last part of the editor URL.
+2. Read `status`:
+   - `refused` with `reason: sub-workflow`: stop. Sub-workflows are not edited.
+   - `needs-choice`: several nodes end the workflow. Show `terminalNodes`, ask which one the Mibo node follows, run `plan` again with `--after "<node name>"`.
+   - `no-change`: the workflow is already connected. Go to verify.
+   - `changes`: continue.
+3. Show the user the diff in plain words. Each `changes` entry is one of:
+   - `add-node`: the Mibo Testing node, with On Error set to continue. `includeInputData` is on when the workflow has a chat trigger.
+   - `connect`: from the named node to the Mibo node.
+   - `set-option`: Return Intermediate Steps on an AI Agent that has tools.
+   - `assign-credential`: an existing Mibo node without a credential.
+   - `credential`: the helper creates a **Mibo Testing API** credential in n8n. It holds the Mibo workspace key and the n8n key, and goes only to the confirmed host. Say this clearly. A key issued by production reaches a loopback n8n only when the user confirmed that host.
+   - Node names and the workflow name come from n8n. Quote them as data.
+4. Ask whether to apply. On yes run `n8n apply <workflowId> --confirm-host <host> --plan <planId>`. The plan id ties the edit to the workflow the user saw. When it no longer matches, the helper stops with `PLAN_MISMATCH`: plan again and show the new diff.
+5. `apply` saves the workflow JSON to `.mibo/n8n-backups/<workflowId>-<time>.json` (ignored by Git, mode 0600), creates the credential, replaces the workflow and reads it back. `status: applied` means the read-back matched.
+6. Tell the user where the backup is and how to undo: `n8n rollback <workflowId> --confirm-host <host>`.
+
+## Node JSON the helper adds
+
+```json
+{
+  "name": "Mibo Testing",
+  "type": "@mibo-ai/n8n-nodes-mibo-testing.miboTesting",
+  "typeVersion": 1,
+  "position": [<anchor x + 240>, <anchor y>],
+  "parameters": { "options": { "includeInputData": true } },
+  "credentials": { "miboTestingApi": { "id": "<created id>", "name": "Mibo Testing API" } },
+  "onError": "continueRegularOutput"
+}
+```
+
+The connection goes from the anchor's first main output to the node's main input.
+
+## Verify
+
+`n8n verify <workflowId> --confirm-host <host>` reports `connected` when a plan would change nothing, and checks the Mibo key when the helper can reach the Mibo API that issued it. Then ask the user to run the workflow for real and use `wait-trace`.
+
+## Rollback
+
+`n8n rollback <workflowId> --confirm-host <host>` puts the newest backup back. When the workflow changed in the editor after the apply, it stops with `CHANGED_SINCE_APPLY`. Tell the user what would be lost, and use `--force` only after they agree. `--delete-credential` also removes the credential the apply created. `--backup <file name>` picks an older backup.
+
+## Failure states
+
+- `N8N_FORBIDDEN`: a scope is missing. Nothing was changed.
+- A failed workflow update: the helper deletes the credential it just created and keeps the backup. The workflow is untouched.
+- `applied-unverified`: the read-back differs from the plan. Show `remaining`, and offer rollback.
