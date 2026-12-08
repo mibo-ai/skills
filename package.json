@@ -1,0 +1,10 @@
+{
+  "name": "mibo-skills",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "check": "node scripts/check-leaks.mjs --self-test && node scripts/check-leaks.mjs",
+    "test:fixtures": "node test/run-samples.mjs"
+  }
+}
