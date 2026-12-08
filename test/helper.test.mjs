@@ -2,6 +2,7 @@
 import { afterEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -880,4 +881,108 @@ test('rewriting .env keeps CRLF line endings', async (t) => {
   await connect(h);
   const text = readFileSync(h.p('.env'), 'utf8');
   assert.match(text, /^A=1\r\nB=2\r\nMIBO_API_KEY=mibo_[0-9a-f]{64}\r\n$/);
+});
+
+// ---------- round 3 ----------
+
+test('git environment variables cannot neutralize the tracked check', async (t) => {
+  const h = await setup(t);
+  mkdirSync(h.p('.MIBO'));
+  writeFileSync(h.p('.MIBO', 'x'), '1');
+  execFileSync('git', ['-C', h.dir, 'add', '-f', '.MIBO/x']);
+  rmSync(h.p('.MIBO'), { recursive: true });
+  const saved = { ...process.env };
+  Object.assign(process.env, { GIT_LITERAL_PATHSPECS: '1', GIT_GLOB_PATHSPECS: '1', GIT_DIR: join(h.dir, 'elsewhere'), GIT_INDEX_FILE: join(h.dir, 'nope') });
+  try {
+    assert.equal((await login(h)).last.error.code, 'MIBO_TRACKED');
+  } finally {
+    for (const k of ['GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_DIR', 'GIT_INDEX_FILE']) {
+      if (k in saved) process.env[k] = saved[k];
+      else delete process.env[k];
+    }
+  }
+  assert.equal(h.fake.requests.length, 0);
+});
+
+test('a corrupt git index fails closed with GIT_FAILED, not as "not a repository"', async (t) => {
+  const h = await setup(t);
+  writeFileSync(h.p('.git', 'index'), 'garbage');
+  const r = await login(h);
+  assert.equal(r.last.error.code, 'GIT_FAILED');
+  assert.equal(h.fake.requests.length, 0);
+});
+
+test('without hard-link support pending.json is still created exclusively', async (t) => {
+  const h = await setup(t);
+  h.fake.auto = { afterPolls: 1, outcome: 'approved' };
+  const realLink = fs.linkSync;
+  fs.linkSync = () => { throw Object.assign(new Error('links unsupported'), { code: 'EPERM' }); };
+  t.after(() => { fs.linkSync = realLink; });
+  const l = await login(h);
+  assert.equal(l.last.status, 'pending-confirmation');
+  assert.equal(mode(h.p('.mibo', 'pending.json')), 0o600);
+  assert.deepEqual(readdirSync(h.p('.mibo')).filter((n) => n.startsWith('tmp-')), []);
+  assert.equal((await h.go(['confirm', 'no'])).last.status, 'declined');
+  // A second creator loses to the first, as with links.
+  h.fake.auto = { afterPolls: 1, outcome: 'approved' };
+  let planted = null;
+  const racing = async (url, init) => {
+    const res = await realFetch(url, init);
+    if (String(url).endsWith('/authorizations/token') && !planted) {
+      planted = '{"winner":true}';
+      writeFileSync(h.p('.mibo', 'pending.json'), planted, { mode: 0o600 });
+    }
+    return res;
+  };
+  const r = await login(h, [], { fetch: racing });
+  assert.equal(r.last.error.code, 'PENDING_EXISTS');
+  assert.equal(readFileSync(h.p('.mibo', 'pending.json'), 'utf8'), planted);
+});
+
+test('device.json is created exclusively and another login\'s file is never overwritten or deleted', async (t) => {
+  const h = await setup(t);
+  mkdirSync(h.p('.mibo'));
+  const other = JSON.stringify(planted({ origin: h.fake.origin }));
+  writeFileSync(h.p('.mibo', 'device.json'), other, { mode: 0o600 });
+  const r = await login(h);
+  assert.equal(r.last.error.code, 'DEVICE_EXISTS');
+  assert.equal(readFileSync(h.p('.mibo', 'device.json'), 'utf8'), other);
+  assert.equal(h.fake.requests.length, 0);
+  // A foreign file that appears while this login polls survives this login's cleanup.
+  rmSync(h.p('.mibo', 'device.json'));
+  h.fake.auto = { afterPolls: 1, outcome: 'denied' };
+  const swap = async (url, init) => {
+    const res = await realFetch(url, init);
+    if (String(url).endsWith('/authorizations/token')) writeFileSync(h.p('.mibo', 'device.json'), other, { mode: 0o600 });
+    return res;
+  };
+  assert.equal((await login(h, [], { fetch: swap })).last.error.code, 'SETUP_AUTHORIZATION_DENIED');
+  assert.equal(readFileSync(h.p('.mibo', 'device.json'), 'utf8'), other);
+});
+
+test('a live waiting login keeps its device file when the user starts another without --resume', async (t) => {
+  const h = await setup(t);
+  assert.equal((await login(h, ['--wait', '6'])).last.status, 'waiting');
+  assert.equal((await login(h)).last.error.code, 'DEVICE_EXISTS');
+  h.fake.approve();
+  assert.equal((await login(h, ['--resume'])).last.status, 'pending-confirmation');
+});
+
+test('.env keeps each line\'s own ending and new lines use the dominant one', async (t) => {
+  const h = await setup(t);
+  writeFileSync(h.p('.env'), 'A=1\r\nB=2\r\nC=3\nMIBO_API_KEY=old\r\nD=4', { mode: 0o600 });
+  h.fake.auto = { afterPolls: 1, outcome: 'approved' };
+  await connect(h);
+  assert.match(readFileSync(h.p('.env'), 'utf8'), /^A=1\r\nB=2\r\nC=3\nMIBO_API_KEY=mibo_[0-9a-f]{64}\r\nD=4\r\n$/);
+});
+
+test('truncated is true when a stored name or email was cut', async (t) => {
+  const h = await setup(t, { fakeOptions: { workspaceName: 'W'.repeat(300) } });
+  h.fake.auto = { afterPolls: 1, outcome: 'approved' };
+  const r = await login(h);
+  assert.equal(r.last.untrustedContent.truncated, true);
+  assert.equal(r.last.untrustedContent.workspaceName.length, 255);
+  const ok = await setup(t);
+  ok.fake.auto = { afterPolls: 1, outcome: 'approved' };
+  assert.equal((await login(ok)).last.untrustedContent.truncated, false);
 });

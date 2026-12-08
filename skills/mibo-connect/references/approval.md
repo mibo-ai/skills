@@ -27,8 +27,8 @@ Run `confirm yes` or `confirm no` only after the user answers in this conversati
 
 - `confirm yes` checks that Git still ignores `.env` and `.mibo/`, writes `MIBO_API_KEY` to `.env` and moves the token to `.mibo/setup-token.json`. The result is `connected`.
 - `confirm no` revokes the setup token and deletes `pending.json`. When a key was issued, it stays active until the user revokes it in Settings, API keys. Pass that on from `keyNote`.
-- `confirm` with no answer, and `doctor`, show the pending workspace and masked email again as labeled data. They write nothing.
-- After 10 minutes the next helper command revokes the pending token and deletes the file. Then run `login` again.
+- `confirm` with no answer, and `doctor`, show a live pending login's workspace and masked email again as labeled data. A live login is written to nothing.
+- A pending file older than 10 minutes is stale. Every helper command, `doctor` and `confirm` with no answer included, revokes its token and deletes the file. `doctor` reports `revoked-stale` and `confirm` reports `PENDING_EXPIRED`. When a key was issued, the message names its mask so the user can revoke it. Then run `login` again.
 
 ## Key outcomes
 
