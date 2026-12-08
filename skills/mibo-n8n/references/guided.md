@@ -16,6 +16,6 @@ Give one numbered step at a time and wait for the user's answer. Each step ends 
 6. **Return Intermediate Steps.** For every AI Agent node that has tools, open the agent, Add Option, **Return Intermediate Steps**, on. Without it Mibo gets no tool calls.
 7. **Keep the workflow going.** Open the Mibo node's Settings tab and set On Error to Continue.
 8. **Save the workflow.** The node reads the saved version.
-9. **Run it.** Send one chat message or call the webhook. Then run `wait-trace`. A manual trigger carries no user message, so use the chat or the webhook.
+9. **Run it.** Send one chat message or call the webhook. Then run `wait-trace --service <name> --since <time of run>` as the skill describes. A manual trigger carries no user message, so use the chat or the webhook.
 
 Leave Agent ID empty. A request ID must differ on every run, so do not set a constant Request ID Override.
