@@ -72,7 +72,8 @@ export function installAuthoring(fake, { envelope, failure, paginate }) {
     if (t.status !== undefined && !['ACTIVE', 'DISABLED'].includes(t.status)) errors.push(issue('status', 'status must be ACTIVE or DISABLED'));
     const c = t.content;
     if (!c || typeof c !== 'object') return [...errors, issue('content', 'content is required')];
-    if (typeof c.scenario !== 'string' || !c.scenario.trim() || c.scenario.length > 1000) errors.push(issue('content.scenario', 'scenario is required, at most 1000 characters'));
+    const filtered = Array.isArray(c.applies_when) && c.applies_when.length > 0;
+    if (typeof c.scenario !== 'string' || (!c.scenario.trim() && (!filtered || c.scenario.length > 0 && /\S/.test(c.scenario))) || c.scenario.length > 1000) errors.push(issue('content.scenario', 'scenario is required, at most 1000 characters'));
     if (!AUTHORING_RULES.passiveClasses.includes(c.passive_class)) errors.push(issue('content.passive_class', 'passive_class must be invariant or conditional'));
     if (Array.isArray(c.applies_when) && c.applies_when.length > 0 && c.passive_class === 'invariant') errors.push(issue('content.applies_when', 'Choose a conditional test to use filters'));
     const a = c.assertions;

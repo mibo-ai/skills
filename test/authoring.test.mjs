@@ -246,6 +246,19 @@ test('filters need a conditional test, and a conditional test with filters still
   assert.equal(ok.last.tests[0].cost.class, 'classifier');
 });
 
+test('a conditional test with filters and a blank scenario routes without the classifier', async (t) => {
+  const h = await setup(t);
+  const agent = h.fake.addTrace('bot', {});
+  const cond = orderTest(agent.id);
+  cond.content = { ...cond.content, passive_class: 'conditional', scenario: '', applies_when: [{ fact: 'tool_call', operator: 'exact', value: 'lookup_order' }] };
+  const r = await h.go(['test', 'validate', h.file('b.json', cond)]);
+  assert.equal(r.last.valid, true);
+  assert.equal(r.last.tests[0].cost.class, 'free');
+  assert.equal(r.last.tests[0].cost.usesClassifier, false);
+  cond.content.applies_when = [];
+  assert.equal((await h.go(['test', 'validate', h.file('c.json', cond)])).last.valid, false);
+});
+
 test('a draft ID must be a UUID', async (t) => {
   const h = await setup(t);
   const agent = h.fake.addTrace('bot', {});
