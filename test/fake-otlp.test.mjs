@@ -116,3 +116,17 @@ test('the strict intake refuses bad IDs and unconfigured service names, the plai
   assert.equal(await post(strict, '/public/traces', mk(' '), h), 400);
   assert.equal(await post(plain, '/public/traces', mk('unknown_service'), { 'content-type': 'application/x-protobuf' }), 200);
 });
+
+test('content follows the exact rule: parts[].content, plain completion text, and the named event only', () => {
+  const none = (attributes, extra) => summarize([{ spans: [span('chat', attributes, extra)] }], INPUT).hasAnyContent;
+  const text = (role, content) => JSON.stringify([{ role, parts: [{ type: 'text', content }] }]);
+  assert.equal(none({ 'gen_ai.input.messages': JSON.stringify([{ role: 'user', content: INPUT.input }]) }), false, 'a plain { role, content } message');
+  assert.equal(none({ 'gen_ai.input.messages': JSON.stringify([{ role: 'user', parts: [{ type: 'text', text: INPUT.input }] }]) }), false, 'part.text');
+  assert.equal(none({ 'gen_ai.completion': JSON.stringify({ messages: [{ content: INPUT.output }] }) }), false, 'a JSON object completion');
+  assert.equal(none({ 'gen_ai.completion': INPUT.output, 'gen_ai.operation.name': 'execute_tool' }), false, 'a completion on execute_tool');
+  assert.equal(none({ 'gen_ai.completion': INPUT.output }), true, 'a plain text completion');
+  assert.equal(none({}, { events: [{ name: 'some.other.event', attributes: { 'gen_ai.input.messages': text('user', INPUT.input) } }] }), false, 'another event');
+  assert.equal(none({}, { events: [{ name: 'gen_ai.client.inference.operation.details', attributes: { 'gen_ai.input.messages': text('user', INPUT.input) } }] }), true, 'the named event');
+  const media = JSON.stringify([{ role: 'assistant', parts: [{ type: 'blob', modality: 'image', content: 'AAAA' }] }]);
+  assert.equal(none({ 'gen_ai.output.messages': media }), true, 'media-only output');
+});

@@ -1,6 +1,6 @@
 # LangSmith OpenTelemetry export
 
-Route: the LangSmith Python SDK exports LangChain and LangGraph runs as OpenTelemetry spans. Long form: https://docs.mibo-ai.com/quickstarts/langsmith-otel/ . Proven locally against a LangGraph sample, with no LangSmith key and no call to LangSmith's servers. Mibo's own checks used `langsmith[otel]` 0.14.17 with LangGraph 1.2.
+Route: the LangSmith Python SDK exports LangChain and LangGraph runs as OpenTelemetry spans. Long form: https://docs.mibo-ai.com/quickstarts/langsmith-otel/ . Proven locally against a LangGraph sample, with no LangSmith key and no call to LangSmith's servers, for the arrival of the trace, the service name, the user input and the tool call. The final reply is not proven: LangSmith sends it as LangChain JSON in `gen_ai.completion`, which Mibo's LangSmith mapping converts, and the local stand-in does not run that mapping. Look at the reply in the dashboard. Mibo's own checks used `langsmith[otel]` 0.14.17 with LangGraph 1.2.
 
 ## Dependencies
 

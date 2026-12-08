@@ -163,58 +163,89 @@ const parseJson = (v) => {
   try { return JSON.parse(v); } catch { return v; }
 };
 
-// One message: { role, parts: [...] } or { role, content: "text" }. Returns { role, text, media }.
-function readMessage(m) {
-  if (!m || typeof m !== 'object') return null;
-  let text = '';
-  let media = false;
-  if (Array.isArray(m.parts)) {
+// Mirrors Mibo's rule for a message list: an array of { role, parts: [...] }. Text lives in parts[].content, with a part
+// type of "text" or none. A plain { role, content } message and a part.text field are not read. Media parts count for
+// any output message and for user input messages. Returns the text found and whether media was found.
+function readMessages(value, direction) {
+  const list = parseJson(value);
+  const role = direction === 'input' ? 'user' : 'assistant';
+  const out = { texts: [], media: false };
+  if (!Array.isArray(list)) return out;
+  for (const m of list) {
+    if (!m || typeof m !== 'object' || !Array.isArray(m.parts)) continue;
     for (const p of m.parts) {
-      if (p?.type === 'blob' || p?.type === 'file' || p?.type === 'uri') media = true;
-      else if (p?.type === 'text' || p?.type === undefined) text += isText(p?.content) ? p.content : isText(p?.text) ? p.text : '';
+      if (!p || typeof p !== 'object') continue;
+      if (p.type === 'blob' || p.type === 'file' || p.type === 'uri') {
+        if (direction === 'output' || m.role === role) out.media = true;
+      } else if (m.role === role && (p.type === undefined || p.type === null || p.type === 'text') && isText(p.content)) {
+        out.texts.push(p.content);
+      }
     }
-  } else if (isText(m.content)) text = m.content;
-  return { role: m.role, text, media };
+  }
+  return out;
 }
 
-const messagesOf = (value) => {
-  const v = parseJson(value);
-  return (Array.isArray(v) ? v : []).map(readMessage).filter(Boolean);
-};
+// A plain string such as input.value or gen_ai.completion. JSON objects and arrays are not text, and a MIME type other
+// than text/plain disqualifies the value.
+function plainText(value, mime) {
+  if (!isText(value)) return undefined;
+  if (mime === 'text/plain') return value;
+  if (mime !== undefined) return undefined;
+  const first = value.trimStart()[0];
+  if (first !== '{' && first !== '[') return value;
+  try {
+    const parsed = JSON.parse(value);
+    return parsed !== null && typeof parsed === 'object' ? undefined : value;
+  } catch {
+    return value;
+  }
+}
 
-// Indexed attributes such as llm.input_messages.0.message.content or gen_ai.prompt.0.content.
+// Indexed OpenInference attributes such as llm.input_messages.0.message.content.
 function indexed(attrs, prefix, roleKey, textKey) {
   const out = [];
   for (let i = 0; i < 64; i++) {
     const role = attrs[`${prefix}.${i}.${roleKey}`];
     const text = attrs[`${prefix}.${i}.${textKey}`];
     if (role === undefined && text === undefined) break;
-    out.push({ role, text: isText(text) ? text : '', media: false });
+    out.push({ role, text: isText(text) ? text : '' });
   }
   return out;
 }
 
+// Message attributes are read from the span, and from the one event that carries them.
+const MESSAGE_EVENT = 'gen_ai.client.inference.operation.details';
+
 function spanContent(span) {
-  const sources = [span.attributes, ...span.events.map((e) => e.attributes ?? {})];
+  const a = span.attributes;
+  const sources = [a, ...span.events.filter((e) => e.name === MESSAGE_EVENT).map((e) => e.attributes ?? {})];
   const input = [];
   const output = [];
-  for (const a of sources) {
-    for (const m of messagesOf(a['gen_ai.input.messages'])) if (m.role === 'user' && (m.text || m.media)) input.push(m.text);
-    for (const m of messagesOf(a['gen_ai.output.messages'])) if (m.role === 'assistant' && (m.text || m.media)) output.push(m.text);
-    if (isText(a['gen_ai.prompt'])) input.push(a['gen_ai.prompt']);
-    if (isText(a['gen_ai.completion'])) output.push(a['gen_ai.completion']);
-    for (const m of indexed(a, 'gen_ai.prompt', 'role', 'content')) if (m.role === 'user' && m.text) input.push(m.text);
-    for (const m of indexed(a, 'gen_ai.completion', 'role', 'content')) if (m.role === 'assistant' && m.text) output.push(m.text);
-    for (const m of indexed(a, 'llm.input_messages', 'message.role', 'message.content')) if (m.role === 'user' && m.text) input.push(m.text);
-    for (const m of indexed(a, 'llm.output_messages', 'message.role', 'message.content')) if (m.role === 'assistant' && m.text) output.push(m.text);
-    // Plain OpenInference values count on spans that are not tools, when they are text.
-    const kind = String(a['openinference.span.kind'] ?? '').toLowerCase();
-    if (kind && kind !== 'tool' && a['input.mime_type'] !== 'application/json') {
-      if (isText(a['input.value'])) input.push(a['input.value']);
-      if (isText(a['output.value'])) output.push(a['output.value']);
-    }
+  let inputMedia = false;
+  let outputMedia = false;
+  for (const src of sources) {
+    const i = readMessages(src['gen_ai.input.messages'], 'input');
+    const o = readMessages(src['gen_ai.output.messages'], 'output');
+    input.push(...i.texts);
+    output.push(...o.texts);
+    inputMedia ||= i.media;
+    outputMedia ||= o.media;
   }
-  return { input, output };
+  if (isText(a['gen_ai.prompt'])) input.push(a['gen_ai.prompt']);
+  if (a['gen_ai.operation.name'] !== 'execute_tool') {
+    const completion = plainText(a['gen_ai.completion']);
+    if (completion !== undefined) output.push(completion);
+  }
+  for (const m of indexed(a, 'llm.input_messages', 'message.role', 'message.content')) if (m.role === 'user' && m.text) input.push(m.text);
+  for (const m of indexed(a, 'llm.output_messages', 'message.role', 'message.content')) if (m.role === 'assistant' && m.text) output.push(m.text);
+  const kind = String(a['openinference.span.kind'] ?? '').toLowerCase();
+  if (kind && kind !== 'tool') {
+    const inValue = plainText(a['input.value'], a['input.mime_type']);
+    const outValue = plainText(a['output.value'], a['output.mime_type']);
+    if (inValue !== undefined) input.push(inValue);
+    if (outValue !== undefined) output.push(outValue);
+  }
+  return { input, output, inputMedia, outputMedia };
 }
 
 const TOOL_NAME_KEYS = ['gen_ai.tool.name', 'tool.name', 'ai.toolCall.name'];
@@ -254,8 +285,8 @@ export function analyze(exports) {
     spanCount: spans.length,
     inputTexts: contents.flatMap((c) => c.input),
     outputTexts: contents.flatMap((c) => c.output),
-    hasInput: contents.some((c) => c.input.length > 0),
-    hasOutput: contents.some((c) => c.output.length > 0),
+    hasInput: contents.some((c) => c.input.length > 0 || c.inputMedia),
+    hasOutput: contents.some((c) => c.output.length > 0 || c.outputMedia),
     toolCalls: spans.flatMap(spanToolCalls),
   };
 }

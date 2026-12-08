@@ -45,7 +45,9 @@ const samples = [
   { name: 'langsmith-python', service: 'langsmith-agent', reference: 'langsmith-otel.md', ...PY,
     // No hiddenWith: with LANGSMITH_HIDE_* on, LangSmith still exports `{}` as the prompt and completion, which Mibo's
     // content rule counts as text. The hidden-trace claim is therefore not proven for this route.
-    env: { LANGSMITH_TRACING: 'true', LANGSMITH_TRACING_MODE: 'otel' } },
+    // LangSmith sends the reply as LangChain JSON in gen_ai.completion. Mibo's LangSmith normalizer turns it into a message,
+    // and this stand-in does not run that normalizer, so the reply is not asserted for this route.
+    env: { LANGSMITH_TRACING: 'true', LANGSMITH_TRACING_MODE: 'otel' }, skipReply: true },
   // The Collector route reuses the OpenAI Python sample and its patch. The agent exports to a Collector built from the
   // reference's YAML, and the Collector fans out to a Mibo stand-in and to a second backend.
   { name: 'collector', sample: 'openai-python', patch: 'openai-python', service: 'openai-python-agent', reference: 'collector.md', ...PY,
@@ -209,13 +211,13 @@ const only = process.argv.slice(2);
 let failed = 0;
 const facts = { tool: TOOL, input: INPUT, output: OUTPUT };
 
-function assertTrace(problems, label, exports, service, requests, encoding) {
+function assertTrace(problems, label, exports, service, requests, encoding, { skipReply = false } = {}) {
   const sum = summarize(exports, facts);
   const wrong = requests.filter((q) => q.encoding !== encoding);
   if (wrong.length) problems.push(`${label}: expected ${encoding} exports, got ${[...new Set(wrong.map((q) => q.encoding))].join(', ')}`);
   if (sum.services.length !== 1 || sum.services[0] !== service) problems.push(`${label}: service names ${JSON.stringify(sum.services)}, expected ${service}`);
   if (!sum.hasInput) problems.push(`${label}: no user message at a key Mibo reads`);
-  if (!sum.hasOutput) problems.push(`${label}: no final reply at a key Mibo reads`);
+  if (!sum.hasOutput && !skipReply) problems.push(`${label}: no final reply at a key Mibo reads`);
   if (!sum.toolStep) problems.push(`${label}: no tool call with a call ID`);
   const roots = new Set(exports.flatMap((e) => e.spans).filter((sp) => !sp.parentSpanId).map((sp) => sp.traceId || 'custom'));
   if (roots.size !== 1) problems.push(`${label}: expected one trace with one root, got ${roots.size} roots`);
@@ -272,7 +274,7 @@ for (const s of samples.filter((x) => only.length === 0 || only.includes(x.name)
         if (otlp.requests.length === 0) problems.push(`no export reached the receiver. stderr: ${r.stderr.slice(-600)}`);
         if (otlp.requests.some((q) => q.status !== 200)) problems.push(`receiver refused an export: ${JSON.stringify(otlp.requests)}`);
         if (s.custom && otlp.requests.some((q) => q.requestId === undefined)) problems.push('custom export sent no x-request-id');
-        assertTrace(problems, 'trace', otlp.exports, s.service, otlp.requests, s.custom ? 'custom-json' : 'protobuf');
+        assertTrace(problems, 'trace', otlp.exports, s.service, otlp.requests, s.custom ? 'custom-json' : 'protobuf', { skipReply: s.skipReply });
 
         // The reference claims that the content setting matters. Prove it: the changed run exports spans without content.
         for (const override of s.hiddenWith ?? []) {
