@@ -1526,11 +1526,16 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const COST_CLASSES = ['free', 'classifier', 'ai_evaluations'];
 const REPORT_SKILLS = ['mibo', 'mibo-connect', 'mibo-instrument', 'mibo-n8n', 'mibo-tests', 'mibo-results'];
 const TEST_FILE_MAX_BYTES = 100 * 1024;
-const EDIT_FIELDS = ['name', 'description', 'content', 'context', 'platformId', 'status', 'confirmedCostClass'];
+const EDIT_FIELDS = ['name', 'description', 'content', 'context', 'platformId', 'status'];
 const MAX_PAGES = 20;
 const MAX_RATE_RETRIES = 2;
 const MAX_RETRY_AFTER_S = 30;
 const REPLAY_POLL_MS = 2000;
+
+// Control, bidirectional and zero-width characters would make the text the user reads differ from the text sent.
+const HIDDEN_RANGES = '\\u007f-\\u009f\\u200b-\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ufeff';
+const HIDDEN_TEXT = new RegExp(`[\\u0000-\\u001f${HIDDEN_RANGES}]|[\\u{e0000}-\\u{e007f}]`, 'u');
+const HIDDEN_TEXT_KEEP_LF = new RegExp(`[\\u0000-\\u0009\\u000b-\\u001f${HIDDEN_RANGES}]|[\\u{e0000}-\\u{e007f}]`, 'u');
 
 const SECRET_PATTERNS = [
   SECRET_SHAPES,
@@ -1544,12 +1549,12 @@ const SECRET_PATTERNS = [
   /\b(?:api[_-]?key|secret|password|token)\b\s*[:=]\s*["']?[A-Za-z0-9._~+/-]{16,}/i,
 ];
 
-// A time-ordered UUID (version 7 layout) for keys the client mints. `seed` makes it repeatable.
+// A UUID for keys the client mints. Random keys use the version 7 layout. Seeded keys are hashes, so they carry version 8.
 function uuidV7(ctx, seed) {
   const bytes = seed ? createHash('sha256').update(seed).digest().subarray(0, 16) : randomBytes(16);
   const ts = BigInt(ctx.now());
   for (let i = 0; i < 6; i++) bytes[i] = seed ? bytes[i] : Number((ts >> BigInt(8 * (5 - i))) & 0xffn);
-  bytes[6] = (bytes[6] & 0x0f) | 0x70;
+  bytes[6] = (bytes[6] & 0x0f) | (seed ? 0x80 : 0x70);
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
   const h = bytes.toString('hex');
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
@@ -1625,6 +1630,7 @@ function checkFileTests(tests) {
   tests.forEach((t, i) => {
     if (typeof t.platformId !== 'string' || !ID_RE.test(t.platformId)) throw new MiboError('USAGE', `Test ${i} needs a platformId. Tests for all agents cannot be created here.`);
     if ('organizationId' in t) throw new MiboError('USAGE', `Test ${i} has organizationId. The workspace comes from the setup token.`);
+    if ('confirmedCostClass' in t) throw new MiboError('USAGE', `Test ${i} has confirmedCostClass. Confirm a cost only with --confirm-cost, after the user accepted it.`);
   });
 }
 
@@ -1766,7 +1772,7 @@ async function cmdTest(ctx, dir, opts, rest) {
       const { creationKey: _given, ...rest2 } = t;
       const key = uuidV7(ctx, `${workspaceId}\n${JSON.stringify(rest2)}`);
       const paid = confirm !== undefined && classes.get(i) === confirm && (t.status ?? 'ACTIVE') === 'ACTIVE';
-      return { ...rest2, creationKey: key, ...(paid && t.confirmedCostClass === undefined ? { confirmedCostClass: confirm } : {}) };
+      return { ...rest2, creationKey: key, ...(paid ? { confirmedCostClass: confirm } : {}) };
     });
     const r = await tokenRequest(ctx, origin, token, 'POST', '/public/setup/tests', { testCases: body });
     return {
@@ -1856,7 +1862,9 @@ async function cmdReplay(ctx, dir, opts, rest) {
   if (opts.draft !== undefined) {
     const draft = readJsonFile(ctx, dir, opts.draft, 'The draft');
     if (!isObject(draft) || !isObject(draft.content)) throw new MiboError('USAGE', 'The draft file needs a name and a content object.');
-    target = { draftId: opts['draft-id'] ?? uuidV7(ctx, `${requestId}\ndraft`), draft: { name: draft.name, content: draft.content, ...(draft.context === undefined ? {} : { context: draft.context }) } };
+    const draftId = opts['draft-id'] ?? uuidV7(ctx, `${requestId}\ndraft`);
+    if (!UUID_RE.test(draftId)) throw new MiboError('USAGE', '--draft-id must be a UUID.');
+    target = { draftId, draft: { name: draft.name, content: draft.content, ...(draft.context === undefined ? {} : { context: draft.context }) } };
   } else {
     target = { testCaseId: idArg(rest[0], 'The test ID') };
   }
@@ -1888,8 +1896,8 @@ function reportBody(ctx, raw, secrets) {
   const { summary, details, skill, errorCode, requestId } = raw;
   const skillVersion = raw.skillVersion ?? VERSION;
   const fail = (m) => { throw new MiboError('REPORT_INVALID', m); };
-  if (typeof summary !== 'string' || summary.length < 10 || summary.length > 200 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(summary)) fail('summary must be 10 to 200 characters on one line.');
-  if (details !== undefined && (typeof details !== 'string' || details.length > 4000 || /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/.test(details))) fail('details must be at most 4000 characters of text with line breaks only.');
+  if (typeof summary !== 'string' || summary.length < 10 || summary.length > 200 || HIDDEN_TEXT.test(summary)) fail('summary must be 10 to 200 characters on one line.');
+  if (details !== undefined && (typeof details !== 'string' || details.length > 4000 || HIDDEN_TEXT_KEEP_LF.test(details))) fail('details must be at most 4000 characters of text with line breaks only.');
   if (!REPORT_SKILLS.includes(skill)) fail(`skill must be one of ${REPORT_SKILLS.join(', ')}.`);
   if (typeof skillVersion !== 'string' || !/^[A-Za-z0-9.-]{1,32}$/.test(skillVersion)) fail('skillVersion must be at most 32 letters, digits, dots and hyphens.');
   if (errorCode !== undefined && (typeof errorCode !== 'string' || !/^[A-Za-z0-9_]{1,64}$/.test(errorCode))) fail('errorCode must be at most 64 letters, digits and underscores.');

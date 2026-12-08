@@ -1,6 +1,6 @@
 # Test shape
 
-A test file holds one test object, an array of tests, or `{ "testCases": [...] }`, at most 50 tests and 100 KiB. The helper adds `creationKey` itself and keeps it stable for a retry of the same file.
+A test file holds one test object, an array of tests, or `{ "testCases": [...] }`, at most 50 tests and 100 KiB. The helper adds `creationKey` itself and keeps it stable for a retry of the same file. Never put `confirmedCostClass` in a file. The helper refuses it, see [cost](cost.md).
 
 ```json
 {
@@ -36,7 +36,7 @@ Never send `organizationId`. The workspace comes from the setup token.
 
 - `passive_class: "invariant"`: the test applies to every trace of the agent. Use it for rules that always hold, such as "never reveals another customer's data". Routing is free.
 - `passive_class: "conditional"`: the test applies only to traces that match `scenario`. Mibo's classifier decides, so the cost class is `classifier`, see [cost](cost.md).
-- `applies_when`: a list of up to 10 exact filters that route without the classifier. Facts are `tool_call`, `user_message` (`contains` or `regex`), `workflow_step`, `model`, `status` (`completed` or `failed`) and `metadata_key`. Each filter is `{ "fact": "tool_call", "operator": "exact", "value": "lookup_order" }`. A test with filters routes deterministically and stays free.
+- `applies_when`: a list of up to 10 filters that narrow a conditional test to traces with a fact. It is refused on an invariant test. Facts are `tool_call`, `workflow_step` and `model` (operator `exact`), `user_message` (operator `contains` or `regex`), `status` (`exact`, value `completed` or `failed`) and `metadata_key` (operator `exact`, plus a `key`). Each filter is `{ "fact": "tool_call", "operator": "exact", "value": "lookup_order" }`. Filters do not make a test free, see [cost](cost.md).
 
 ## The scenario
 

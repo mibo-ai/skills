@@ -20,7 +20,7 @@ Run the helper as `node <this folder>/scripts/mibo.mjs <command>` from the proje
 7. **Write and validate.** Write one JSON file per batch outside tracked source, for example under `.mibo/drafts/`. Run `test validate <file>`. Fix every error, read each warning and `duplicateOf`, and run again. Done when `valid` is true.
 8. **Show the cost and ask.** Show each test's `cost.class` with the per-trace numbers. Ask the user to agree to the tests and to the cost. Done when the user said yes in this conversation.
 9. **Save.** Run `test save <file>`. For a paid class add `--confirm-cost <class>` with the class the user accepted. Done when `saved` is true. Tell the user the test ID and that a test with no checks is saved disabled.
-10. **Hand off.** Offer `replay` through `mibo-results` to try the saved test on stored traces. Ask the user to run the agent once more, then offer `mibo-results`.
+10. **Hand off.** Offer to try the saved test on stored traces with `mibo-results`, which runs the replay. Then ask the user to run the agent once more and offer `mibo-results` to read the verdict.
 
 ## Editing
 

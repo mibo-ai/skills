@@ -12,6 +12,6 @@
 | "The workflow must reach a step" | `node_call` |
 | "It must send an image or a file" | `media` |
 | "It should sound helpful" or "should not invent facts" | `semantic`, with the cost shown first |
-| "Only for refund questions" | `applies_when`, or a conditional scenario |
+| "Only for refund questions" | A conditional scenario, optionally with `applies_when`. It uses the classifier |
 
 Write three to five tests first, procedural before semantic. A small set the user understands beats a large set they never read.

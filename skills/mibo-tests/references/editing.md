@@ -6,7 +6,7 @@
 
 ## Commands
 
-- `test edit <id> <file> --version <n>`. The file holds only the fields to change: `name`, `description`, `content`, `context`, `platformId`, `status`, `confirmedCostClass`. A changed `content` replaces the whole content, so send the full content, not a patch of it.
+- `test edit <id> <file> --version <n>`. The file holds only the fields to change: `name`, `description`, `content`, `context`, `platformId`, `status`. The helper refuses `confirmedCostClass` in the file. Use `--confirm-cost`. A changed `content` replaces the whole content, so send the full content, not a patch of it.
 - `test disable <id> --version <n>` stops the test from evaluating. Traces already evaluated keep their results.
 - `test enable <id> --version <n>` turns it on again. For a paid class add `--confirm-cost <class>`, after the user accepted it.
 - `--confirm-cost` is also needed for a plain rename of an active paid test.

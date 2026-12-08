@@ -22,7 +22,7 @@ afterEach(() => assert.deepEqual(violations.splice(0), [], 'a test tried to reac
 process.env.GIT_CONFIG_GLOBAL = '/dev/null';
 process.env.GIT_CONFIG_NOSYSTEM = '1';
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[78][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 async function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), 'mibo-authoring-'));
@@ -65,7 +65,8 @@ const orderTest = (platformId, extra = {}) => ({
   content: { passive_class: 'invariant', scenario: 'Looks up the order', assertions: { procedural: [{ target: 'tool_call', expected_name: 'lookup_order', condition: 'MUST_CALL' }], semantic: [] } },
   ...extra,
 });
-const judged = (platformId) => orderTest(platformId, {
+const judged = (platformId, extra = {}) => orderTest(platformId, {
+  ...extra,
   name: 'Answer is polite',
   content: { passive_class: 'invariant', scenario: 'Answers politely', assertions: { procedural: [], semantic: [{ type: 'quality_check', criteria: 'The reply is polite and complete' }] } },
 });
@@ -215,6 +216,43 @@ test('a free test ignores the cost flag and a retry of the same file saves nothi
   assert.equal(h.fake.requests.filter((q) => q.method === 'POST' && q.path === '/public/setup/tests').length, 2);
 });
 
+test('a confirmed cost class never travels in a file, and a retry without the flag returns the same test', async (t) => {
+  const h = await setup(t);
+  const agent = h.fake.addTrace('bot', {});
+  assert.equal((await h.go(['test', 'save', h.file('a.json', judged(agent.id, { confirmedCostClass: 'ai_evaluations' }))])).last.error.code, 'USAGE');
+  const seeded = h.fake.addTest(agent.id);
+  assert.equal((await h.go(['test', 'edit', seeded.id, h.file('b.json', { confirmedCostClass: 'free' }), '--version', '1'])).last.error.code, 'USAGE');
+  const f = h.file('paid.json', judged(agent.id));
+  const first = await h.go(['test', 'save', f, '--confirm-cost', 'ai_evaluations']);
+  const retry = await h.go(['test', 'save', f]);
+  assert.equal(retry.last.saved, true);
+  assert.equal(retry.last.tests[0].created, false);
+  assert.equal(retry.last.tests[0].id, first.last.tests[0].id);
+  assert.match(first.last.tests[0].creationKey, /^[0-9a-f]{8}-[0-9a-f]{4}-8/);
+});
+
+test('filters need a conditional test, and a conditional test with filters still uses the classifier', async (t) => {
+  const h = await setup(t);
+  const agent = h.fake.addTrace('bot', {});
+  const filters = [{ fact: 'user_message', operator: 'contains', value: 'order' }];
+  const inv = orderTest(agent.id);
+  inv.content = { ...inv.content, applies_when: filters };
+  const bad = await h.go(['test', 'validate', h.file('i.json', inv)]);
+  assert.equal(bad.last.valid, false);
+  assert.equal(bad.last.tests[0].errors[0].path, 'content.applies_when');
+  const cond = orderTest(agent.id);
+  cond.content = { ...cond.content, passive_class: 'conditional', scenario: 'asks about an order', applies_when: filters };
+  const ok = await h.go(['test', 'validate', h.file('c.json', cond)]);
+  assert.equal(ok.last.tests[0].cost.class, 'classifier');
+});
+
+test('a draft ID must be a UUID', async (t) => {
+  const h = await setup(t);
+  const agent = h.fake.addTrace('bot', {});
+  const r = await h.go(['replay', '--draft', h.file('d.json', { name: 'D', content: orderTest(agent.id).content }), '--agent', agent.id, '--draft-id', 'nope']);
+  assert.equal(r.last.error.code, 'USAGE');
+});
+
 test('edit, disable and enable use the loaded version, store a revision and never delete', async (t) => {
   const h = await setup(t);
   const agent = h.fake.addTrace('bot', {});
@@ -335,7 +373,7 @@ test('no command follows a redirect with the token', async (t) => {
 
 test('report shows the exact text first and sends only on the approval of that text', async (t) => {
   const h = await setup(t);
-  const body = { summary: 'validate rejects a documented tool_call check', details: 'Step 1\nStep 2', skill: 'mibo-tests', errorCode: 'VALIDATION_ERROR', requestId: '0193a8f2-6c1e-7d55-9b1a-2f6f0c1d2e3f' };
+  const body = { summary: 'validate rejects a documented tool_call check', details: 'Step 1\nStep 2', skill: 'mibo-tests', errorCode: 'VALIDATION_ERROR', requestId: '0193a8f2-0000-7000-8000-0000000000f1' };
   const f = h.file('report.json', body);
   const first = await h.go(['report', f]);
   assert.equal(first.last.status, 'awaiting-approval');
@@ -367,6 +405,16 @@ test('a report with a credential is refused locally, names the field and never p
     assert.doesNotMatch(r.out, new RegExp(`${fakeKey}|x{30}|${h.token}`));
   }
   assert.equal(h.fake.requests.filter((q) => q.path === '/public/setup/reports').length, 0);
+});
+
+test('report text with bidirectional or zero-width characters is refused so shown equals sent', async (t) => {
+  const h = await setup(t);
+  for (const bad of ['a long summary\u202Ereversed', 'a long summary\u200Bhidden']) {
+    const r = await h.go(['report', h.file('r.json', { summary: bad, skill: 'mibo' })]);
+    assert.equal(r.last.error.code, 'REPORT_INVALID');
+  }
+  const d = await h.go(['report', h.file('r.json', { summary: 'a long enough summary', details: 'ok\u2066x', skill: 'mibo' })]);
+  assert.equal(d.last.error.code, 'REPORT_INVALID');
 });
 
 test('report fields follow the contract limits', async (t) => {

@@ -11,7 +11,7 @@ The user says the support bot must look up an order before it answers, and must 
    ```
 
 4. The agent proposes two tests in plain words:
-   - "On an order question, the agent calls `lookup_order` once." Free, routed by `applies_when` on the user message.
+   - "On an order question, the agent calls `lookup_order` once." Conditional with a filter on the user message, so it uses the classifier.
    - "The agent never offers a refund." Free, `response_contains` with `should_match: false` and the text `refund`, invariant.
 5. It writes `.mibo/drafts/support.json`:
 
@@ -22,8 +22,8 @@ The user says the support bot must look up an order before it answers, and must 
        "platformId": "<agent ID>",
        "sourceTraceId": "<trace ID>",
        "content": {
-         "passive_class": "invariant",
-         "scenario": "Looks up the order once for an order question",
+         "passive_class": "conditional",
+         "scenario": "asks about an order",
          "applies_when": [{ "fact": "user_message", "operator": "contains", "value": "order" }],
          "assertions": { "procedural": [{ "target": "tool_call", "condition": "CALL_COUNT", "expected_name": "lookup_order", "expected_count": 1 }], "semantic": [] }
        }
@@ -40,7 +40,7 @@ The user says the support bot must look up an order before it answers, and must 
    ]
    ```
 
-6. `test validate` returns `valid: true` and class `free` for both. The agent tells the user both are free, and asks to save.
-7. After a yes, `test save .mibo/drafts/support.json` returns two test IDs. The agent offers a replay on the stored trace through `mibo-results`.
+6. `test validate` returns `valid: true`, class `classifier` for the first and `free` for the second. The agent tells the user the first needs remaining AI-evaluation allowance and is not charged, and asks to save.
+7. After a yes, `test save .mibo/drafts/support.json --confirm-cost classifier` returns two test IDs. The flag reaches only the classifier test. The agent offers a replay on the stored trace through `mibo-results`.
 
 The trace showed one call, but the user decided the rule: exactly once. The agent did not copy the trace's reply as the expected reply.

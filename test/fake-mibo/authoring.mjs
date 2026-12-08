@@ -50,7 +50,8 @@ export function installAuthoring(fake, { envelope, failure, paginate }) {
 
   const costOf = (content) => {
     const semantic = content.assertions?.semantic?.length ?? 0;
-    const classifier = content.passive_class === 'conditional';
+    // Routing uses the classifier for every test that is not invariant and has a non-blank scenario, filters or not.
+    const classifier = content.passive_class !== 'invariant' && typeof content.scenario === 'string' && content.scenario.trim() !== '';
     return {
       class: semantic > 0 ? 'ai_evaluations' : classifier ? 'classifier' : 'free',
       usesClassifier: classifier,
@@ -67,11 +68,13 @@ export function installAuthoring(fake, { envelope, failure, paginate }) {
     if (unknown.length) errors.push(issue('', `Unknown field ${unknown[0]}`));
     if (typeof t.name !== 'string' || !t.name.trim()) errors.push(issue('name', 'name is required'));
     if (t.creationKey !== undefined && !UUID.test(t.creationKey)) errors.push(issue('creationKey', 'creationKey must be a UUID'));
+    if (t.confirmedCostClass !== undefined && !['free', 'classifier', 'ai_evaluations'].includes(t.confirmedCostClass)) errors.push(issue('confirmedCostClass', 'unknown cost class'));
     if (t.status !== undefined && !['ACTIVE', 'DISABLED'].includes(t.status)) errors.push(issue('status', 'status must be ACTIVE or DISABLED'));
     const c = t.content;
     if (!c || typeof c !== 'object') return [...errors, issue('content', 'content is required')];
     if (typeof c.scenario !== 'string' || !c.scenario.trim() || c.scenario.length > 1000) errors.push(issue('content.scenario', 'scenario is required, at most 1000 characters'));
     if (!AUTHORING_RULES.passiveClasses.includes(c.passive_class)) errors.push(issue('content.passive_class', 'passive_class must be invariant or conditional'));
+    if (Array.isArray(c.applies_when) && c.applies_when.length > 0 && c.passive_class === 'invariant') errors.push(issue('content.applies_when', 'Choose a conditional test to use filters'));
     const a = c.assertions;
     if (!a || !Array.isArray(a.procedural) || !Array.isArray(a.semantic)) return [...errors, issue('content.assertions', 'assertions needs procedural and semantic arrays')];
     a.procedural.forEach((x, i) => {
@@ -182,7 +185,8 @@ export function installAuthoring(fake, { envelope, failure, paginate }) {
       const dup = results.find((r) => r.duplicateOf);
       const saved = [];
       for (const [i, t] of tests.entries()) {
-        const bodyHash = sha({ ...t });
+        const { confirmedCostClass: _ignored, ...forHash } = t;
+        const bodyHash = sha(forHash);
         const prior = fake.tests.find((s) => s.creationKey === t.creationKey);
         if (prior) {
           if (prior.bodyHash !== bodyHash) return { status: 409, body: failure('IDEMPOTENCY_KEY_REUSED') };
