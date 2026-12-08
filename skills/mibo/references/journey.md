@@ -4,6 +4,7 @@ Read the rows top to bottom. The first row that matches wins.
 
 | doctor shows | Meaning | Next skill |
 | --- | --- | --- |
+| `pending.state` is `awaiting-confirmation` | A login waits for the user's answer | `mibo-connect`, which asks for it |
 | `key.state` is `absent`, `invalid` or `expired` | No working workspace key | `mibo-connect` |
 | `token.state` is `absent`, `expired`, `rejected` or `origin-mismatch` | No working setup token | `mibo-connect` |
 | `token.state` is `unreadable` | The token file is damaged or unsafe | `mibo-connect`, which replaces it |

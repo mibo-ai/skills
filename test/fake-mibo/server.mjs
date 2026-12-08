@@ -77,7 +77,7 @@ export async function startFakeMibo(options = {}) {
     return {
       status: 'approved',
       workspace: { id: workspace.id },
-      untrustedContent: { notice: NOTICE, truncated: false, workspaceName: o.workspaceName ?? workspace.name, approverMaskedEmail: workspace.maskedEmail },
+      untrustedContent: { notice: NOTICE, truncated: false, workspaceName: o.workspaceName ?? workspace.name, approverMaskedEmail: workspace.maskedEmail, ...(fake.config.extraUntrusted ?? {}) },
       apiKey: key ? { key, mask: `mibo_...${key.slice(-4)}`, expiresAt: null } : null,
       apiKeyOmittedReason: reason,
       setupToken: { id: token.id, token: token.token, expiresAt: token.expiresAt },
@@ -155,7 +155,9 @@ export async function startFakeMibo(options = {}) {
     if (m === 'POST' && p === '/public/setup/check') {
       const k = fake.keys.get(req.headers['x-api-key']);
       if (!k) return { status: 401, body: failure('UNAUTHORIZED') };
-      if (!CLIENTS.includes(body?.client)) return { status: 400, body: failure('VALIDATION_ERROR') };
+      if (k.expired) return { status: 401, body: failure('API_KEY_EXPIRED') };
+      const extra = Object.keys(body ?? {}).filter((f) => f !== 'client' && f !== 'serviceName');
+      if (!CLIENTS.includes(body?.client) || extra.length > 0) return { status: 400, body: failure('VALIDATION_ERROR') };
       fake.checksToday = (fake.checksToday ?? 0) + 1;
       if (fake.checksToday > 20) return { status: 429, body: failure('SETUP_CHECK_LIMIT_REACHED'), headers: { 'retry-after': '3600' } };
       let agent = null;
@@ -204,7 +206,7 @@ export async function startFakeMibo(options = {}) {
             agents: fake.agents.map((a) => ({
               id: a.id,
               untrustedContent: { notice: NOTICE, truncated: false, name: a.serviceName, serviceName: a.serviceName },
-              state: a.lastTraceAt ? 'active' : 'waiting',
+              state: a.lastTraceAt ? 'receiving' : 'waiting',
               archived: false,
               lastTraceAt: a.lastTraceAt,
               lastConnectionCheckAt: null,
