@@ -905,18 +905,22 @@ async function cmdLogout(ctx, dir) {
   };
 }
 
-// Reads the agents of the token's workspace, following cursors up to a fixed number of pages.
+// Reads the agents of the token's workspace. The route has no name filter, so it follows every cursor.
+// The cap is a guard against a runaway loop, far above any plan's agent count.
+const MAX_AGENT_PAGES = 100;
+const CLOCK_SKEW_MS = 60 * 1000;
+
 async function listAgents(ctx, origin, token) {
   const agents = [];
   let cursor = null;
-  for (let page = 0; page < 5; page++) {
+  for (let page = 0; page < MAX_AGENT_PAGES; page++) {
     const route = `/public/setup/agents?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
     const r = await request(ctx, { origin, method: 'GET', route, headers: bearer(token), credentialed: true });
     if (Array.isArray(r.data?.agents)) agents.push(...r.data.agents);
     cursor = r.data?.nextCursor ?? null;
-    if (!cursor) return { agents, more: false };
+    if (!cursor) return { agents, complete: true };
   }
-  return { agents, more: true };
+  return { agents, complete: false };
 }
 
 function serviceOption(value) {
@@ -929,15 +933,10 @@ function serviceOption(value) {
 }
 
 const agentView = (a) => ({ id: a.id, state: a.state, archived: a.archived, lastTraceAt: a.lastTraceAt, withoutContent: a.withoutContent ?? null, untrustedContent: a.untrustedContent });
+const matchService = (agents, service) => agents.find((a) => a.untrustedContent?.serviceName === service) ?? null;
 
-// One page-following read of trace summaries, newest first. `service` narrows it to one agent.
-async function readTraces(ctx, origin, token, { service, since, maxPages = 2 }) {
-  const { agents } = await listAgents(ctx, origin, token);
-  let agent = null;
-  if (service !== undefined) {
-    agent = agents.find((a) => a.untrustedContent?.serviceName === service) ?? null;
-    if (!agent) return { agent: null, traces: [], total: 0, hiddenWithoutContent: 0, more: false };
-  }
+// One read of trace summaries, newest first, following cursors up to `maxPages`. `agent` narrows it to one agent.
+async function readTraces(ctx, origin, token, { agent, since, maxPages = 2 }) {
   const traces = [];
   let cursor = null;
   let total = 0;
@@ -955,7 +954,7 @@ async function readTraces(ctx, origin, token, { service, since, maxPages = 2 }) 
     cursor = d.nextCursor ?? null;
     if (!cursor) break;
   }
-  return { agent, agents, traces, total, hiddenWithoutContent: hidden, more: Boolean(cursor) };
+  return { traces, total, hiddenWithoutContent: hidden, more: Boolean(cursor) };
 }
 
 const traceView = (t) => ({
@@ -977,14 +976,25 @@ async function cmdTraces(ctx, dir, opts) {
   await sweepPending(ctx, dir);
   const { origin, token } = requireToken(ctx, dir);
   const service = serviceOption(opts.service);
-  const r = await readTraces(ctx, origin, token, { service });
-  if (service !== undefined && !r.agent) {
-    return { ok: true, command: 'traces', agent: null, hint: 'No agent has this service name yet. Check the spelling, or run the agent once.' };
+  let agent = null;
+  if (service !== undefined) {
+    const list = await listAgents(ctx, origin, token);
+    agent = matchService(list.agents, service);
+    if (!agent) {
+      return {
+        ok: true,
+        command: 'traces',
+        agent: null,
+        agentsListComplete: list.complete,
+        hint: list.complete ? 'No agent has this service name yet. Check the spelling, or run the agent once.' : 'The agent list was cut short before a match. Try again.',
+      };
+    }
   }
+  const r = await readTraces(ctx, origin, token, { agent });
   return {
     ok: true,
     command: 'traces',
-    agent: r.agent ? agentView(r.agent) : undefined,
+    agent: agent ? agentView(agent) : undefined,
     total: r.total,
     hiddenWithoutContent: r.hiddenWithoutContent,
     more: r.more,
@@ -992,8 +1002,11 @@ async function cmdTraces(ctx, dir, opts) {
   };
 }
 
-// Polls until a trace with message content shows up for the service. Traces without content are hidden by Mibo,
-// so they are reported through the agent's withoutContent marker and the hidden count, and the wait ends early.
+// Polls until a trace with message content shows up for the service. Mibo hides traces without content, so they show
+// only as a hidden count, and the wait ends early when that count grows. Reads stay well under the token's 120 requests
+// a minute: the agent is resolved once, each poll is one request, and the interval backs off.
+const POLL_STEPS_MS = [2000, 3000, 5000, 8000, 10000];
+
 async function cmdWaitTrace(ctx, dir, opts) {
   await sweepPending(ctx, dir);
   const { origin, token } = requireToken(ctx, dir);
@@ -1004,41 +1017,59 @@ async function cmdWaitTrace(ctx, dir, opts) {
   if (opts.since !== undefined) {
     const ms = Date.parse(opts.since);
     if (!Number.isFinite(ms)) throw new MiboError('USAGE', '--since must be an ISO 8601 time.');
-    since = new Date(ms).toISOString();
+    // Mibo stamps receivedAt with its own clock, so leave room for a skewed local clock.
+    since = new Date(ms - CLOCK_SKEW_MS).toISOString();
   }
   const deadline = ctx.now() + timeoutS * 1000;
-  let agentSeen = false;
+  let agent = null;
+  let lastHidden = 0;
+  let step = 0;
+  const pause = async (ms) => {
+    const left = deadline - ctx.now();
+    if (left <= 0) return false;
+    await ctx.sleep(Math.min(ms, left));
+    return true;
+  };
   for (;;) {
-    let r;
+    let wait = POLL_STEPS_MS[Math.min(step++, POLL_STEPS_MS.length - 1)];
     try {
-      r = await readTraces(ctx, origin, token, { service, since, maxPages: 1 });
+      if (!agent) {
+        const list = await listAgents(ctx, origin, token);
+        agent = matchService(list.agents, service);
+      }
+      if (agent) {
+        const r = await readTraces(ctx, origin, token, { agent, since, maxPages: 1 });
+        if (r.traces.length > 0) {
+          return { ok: true, command: 'wait-trace', status: 'received', contentCaptured: true, since, agent: agentView(agent), total: r.total, traces: r.traces.slice(0, 5).map(traceView) };
+        }
+        // The hidden count has no time filter, so it only says when to look at the agent's withoutContent marker.
+        // That marker carries the time of the last hidden trace, which --since can be compared with.
+        if (r.hiddenWithoutContent > 0 && r.hiddenWithoutContent !== lastHidden) {
+          lastHidden = r.hiddenWithoutContent;
+          const fresh = (await listAgents(ctx, origin, token)).agents.find((a) => a.id === agent.id) ?? agent;
+          const wc = fresh.withoutContent;
+          if (!since || (wc && Date.parse(wc.lastAt) >= Date.parse(since))) {
+            return {
+              ok: true,
+              command: 'wait-trace',
+              status: 'received-without-content',
+              contentCaptured: false,
+              since,
+              agent: agentView(fresh),
+              hiddenWithoutContent: r.hiddenWithoutContent,
+              dialect: wc?.dialect ?? null,
+              hint: 'Traces arrived without message content, so Mibo hides them. Turn content capture on for this framework, then run the agent again.',
+            };
+          }
+        }
+      }
     } catch (e) {
-      if (!e.extra?.transient || ctx.now() + 3000 > deadline) throw e;
+      if (!(e instanceof MiboError) || !e.extra?.transient) throw e;
+      if (e.extra.retryAfter) wait = Math.max(wait, Math.min(e.extra.retryAfter, 120) * 1000);
     }
-    if (r?.agent) {
-      agentSeen = true;
-      if (r.traces.length > 0) {
-        return { ok: true, command: 'wait-trace', status: 'received', contentCaptured: true, agent: agentView(r.agent), total: r.total, traces: r.traces.slice(0, 5).map(traceView) };
-      }
-      const wc = r.agent.withoutContent;
-      const recent = wc && (!since || Date.parse(wc.lastAt) >= Date.parse(since));
-      if (recent || (!since && r.hiddenWithoutContent > 0)) {
-        return {
-          ok: true,
-          command: 'wait-trace',
-          status: 'received-without-content',
-          contentCaptured: false,
-          agent: agentView(r.agent),
-          hiddenWithoutContent: r.hiddenWithoutContent,
-          dialect: wc?.dialect ?? null,
-          hint: 'Traces arrived without message content, so Mibo hides them. Turn content capture on for this framework, then run the agent again.',
-        };
-      }
+    if (!(await pause(wait)) || ctx.now() >= deadline) {
+      return { ok: true, command: 'wait-trace', status: 'timeout', contentCaptured: null, agentSeen: Boolean(agent), waitedSeconds: timeoutS, hint: 'No trace arrived in time. Follow the no-trace reference.' };
     }
-    if (ctx.now() + 2000 > deadline) {
-      return { ok: true, command: 'wait-trace', status: 'timeout', contentCaptured: null, agentSeen, waitedSeconds: timeoutS, hint: 'No trace arrived in time. Follow the no-trace reference.' };
-    }
-    await ctx.sleep(2000);
   }
 }
 

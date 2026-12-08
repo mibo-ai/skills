@@ -1,8 +1,8 @@
 diff --git a/main.mjs b/main.mjs
-index 56d6760..7082e6f 100644
+index 56d6760..985a5de 100644
 --- a/main.mjs
 +++ b/main.mjs
-@@ -1,6 +1,24 @@
+@@ -1,6 +1,25 @@
  // Plain fetch tool loop against the OpenAI-compatible endpoint, no SDK.
 +import { randomUUID } from 'node:crypto';
 +
@@ -11,10 +11,11 @@ index 56d6760..7082e6f 100644
 +// Mibo trace export. Failures are logged and never reach the agent.
 +const nowNs = () => String(BigInt(Date.now()) * 1_000_000n);
 +async function sendTrace(spans) {
++  if (!process.env.MIBO_API_KEY) return;
 +  try {
 +    const res = await fetch(process.env.MIBO_TRACES_URL ?? 'https://api.mibo-ai.com/public/traces', {
 +      method: 'POST',
-+      headers: { 'content-type': 'application/json', 'x-api-key': process.env.MIBO_API_KEY ?? '', 'x-request-id': randomUUID() },
++      headers: { 'content-type': 'application/json', 'x-api-key': process.env.MIBO_API_KEY, 'x-request-id': randomUUID() },
 +      body: JSON.stringify({ serviceName: 'json-api-agent', spans }),
 +      signal: AbortSignal.timeout(10_000),
 +    });
@@ -27,7 +28,7 @@ index 56d6760..7082e6f 100644
  const tools = [{
    type: 'function',
    function: {
-@@ -22,15 +40,36 @@ async function complete(messages) {
+@@ -22,15 +41,36 @@ async function complete(messages) {
    return (await res.json()).choices[0].message;
  }
  
@@ -60,7 +61,7 @@ index 56d6760..7082e6f 100644
    for (const call of message.tool_calls) {
 +    spans.push({
 +      span_id: call.id, parent_span_id: 'root', name: call.function.name, start_time_unix_nano: nowNs(), end_time_unix_nano: nowNs(),
-+      attributes: { 'gen_ai.tool.name': call.function.name, 'gen_ai.tool.call.arguments': call.function.arguments }, status: { code: 1 },
++      attributes: { 'gen_ai.tool.name': call.function.name, 'gen_ai.tool.call.id': call.id, 'gen_ai.tool.call.arguments': call.function.arguments }, status: { code: 1 },
 +    });
      messages.push({ role: 'tool', tool_call_id: call.id, content: getOrderStatus(JSON.parse(call.function.arguments)) });
    }

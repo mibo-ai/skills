@@ -19,25 +19,30 @@ uv add traceloop-sdk==0.63.1 opentelemetry-sdk==1.45.2 opentelemetry-exporter-ot
 Pass a Mibo exporter to the SDK in place of its default. The `app_name` becomes the service name.
 
 ```python
-Traceloop.init(
-    app_name="<confirmed-service-name>",
-    exporter=OTLPSpanExporter(
-        endpoint=os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces"),
-        headers={"x-api-key": os.environ["MIBO_API_KEY"]},
-    ),
-)
+if os.environ.get("MIBO_API_KEY"):
+    Traceloop.init(
+        app_name="<confirmed-service-name>",
+        exporter=OTLPSpanExporter(
+            endpoint=os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces"),
+            headers={"x-api-key": os.environ["MIBO_API_KEY"]},
+        ),
+    )
 ```
 
 ```ts
-traceloop.initialize({
-  appName: "<confirmed-service-name>",
-  exporter: new OTLPTraceExporter({
-    url: process.env.MIBO_OTLP_TRACES_ENDPOINT ?? "https://api.mibo-ai.com/public/traces",
-    headers: { "x-api-key": process.env.MIBO_API_KEY ?? "" },
-  }),
-  instrumentModules: { openAI: OpenAI },
-});
+if (process.env.MIBO_API_KEY) {
+  traceloop.initialize({
+    appName: "<confirmed-service-name>",
+    exporter: new OTLPTraceExporter({
+      url: process.env.MIBO_OTLP_TRACES_ENDPOINT ?? "https://api.mibo-ai.com/public/traces",
+      headers: { "x-api-key": process.env.MIBO_API_KEY },
+    }),
+    instrumentModules: { openAI: OpenAI },
+  });
+}
 ```
+
+Without the key the app runs untraced. Never let a missing key stop the agent.
 
 An app that already exports Traceloop data to another backend sets `TRACELOOP_BASE_URL` for it. Do not change that. Use [collector](collector.md) for fan-out, or keep the existing exporter and add Mibo's as a second span processor.
 

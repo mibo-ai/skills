@@ -5,7 +5,7 @@ Route: the OpenInference instrumentation for the `openai` package. Mibo maps its
 ## Dependencies
 
 ```sh
-npm install --save-exact @arizeai/openinference-instrumentation-openai@4.7.2 @opentelemetry/api@1.10.0 @opentelemetry/sdk-node@0.301.2 @opentelemetry/exporter-trace-otlp-proto@0.301.2
+npm install --save-exact @arizeai/openinference-instrumentation-openai@4.7.2 @opentelemetry/api@1.10.0 @opentelemetry/sdk-node@0.301.2 @opentelemetry/exporter-trace-otlp-proto@0.301.2 @opentelemetry/sdk-trace@3.1.1
 ```
 
 `@opentelemetry/sdk-node` 0.301 needs `@opentelemetry/api` 1.10, so install them together. Use the project's package manager.
@@ -19,29 +19,41 @@ import { trace } from '@opentelemetry/api';
 import { OpenAIInstrumentation } from '@arizeai/openinference-instrumentation-openai';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { NodeSDK } from '@opentelemetry/sdk-node';
+import { BatchSpanProcessor } from '@opentelemetry/sdk-trace';
 
 const instrumentation = new OpenAIInstrumentation();
 instrumentation.manuallyInstrument(OpenAI);
 const sdk = new NodeSDK({
   serviceName: '<confirmed-service-name>',
-  traceExporter: new OTLPTraceExporter({
-    url: process.env.MIBO_OTLP_TRACES_ENDPOINT ?? 'https://api.mibo-ai.com/public/traces',
-    headers: { 'x-api-key': process.env.MIBO_API_KEY ?? '' },
-    timeoutMillis: 10_000,
-  }),
+  // Without a key there is no Mibo exporter, and the SDK must not fall back to its default one.
+  spanProcessors: process.env.MIBO_API_KEY
+    ? [new BatchSpanProcessor({
+        exporter: new OTLPTraceExporter({
+          url: process.env.MIBO_OTLP_TRACES_ENDPOINT ?? 'https://api.mibo-ai.com/public/traces',
+          headers: { 'x-api-key': process.env.MIBO_API_KEY },
+          timeoutMillis: 10_000,
+        }),
+      })]
+    : [],
   instrumentations: [instrumentation],
 });
 sdk.start();
 ```
 
-Wrap one agent request in a root span and shut down at the end. Use `try` and `finally` so the span always ends:
+Wrap one agent request in a root span and shut down at the end. The span ends and the SDK flushes even when the request throws:
 
 ```js
-await trace.getTracer('agent').startActiveSpan('agent_request', async (span) => {
-  // the existing request code, unchanged
-  span.end();
-});
-await sdk.shutdown();
+try {
+  await trace.getTracer('agent').startActiveSpan('agent_request', async (span) => {
+    try {
+      // the existing request code, unchanged
+    } finally {
+      span.end();
+    }
+  });
+} finally {
+  await sdk.shutdown();
+}
 ```
 
 Without the wrapper every model call becomes its own trace.

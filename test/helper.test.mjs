@@ -1162,3 +1162,51 @@ test('traces sends the setup token only to the selected loopback origin', async 
   assert.equal(r.code, 1);
   assert.equal(r.last.error.code, 'ORIGIN_MISMATCH');
 });
+
+test('wait-trace resolves the agent once and reads one route per poll', async (t) => {
+  const h = await connected(t);
+  h.fake.addTrace('support-bot', { hidden: true, receivedAt: '2020-01-01T00:00:00.000Z' });
+  let reads = 0;
+  h.fake.beforeRoute = (req, url) => {
+    if (url.pathname === '/public/setup/traces' && ++reads === 3) h.fake.addTrace('support-bot', { title: 'real', hasToolCalls: true });
+  };
+  const r = await h.go(['wait-trace', '--service', 'support-bot', '--timeout', '60', '--since', '2026-01-01T00:00:00Z']);
+  assert.equal(r.last.status, 'received');
+  const agentReads = h.fake.requests.filter((q) => q.path.startsWith('/public/setup/agents')).length;
+  // One read resolves the agent. The hidden trace is older than --since, so the marker is read once more and ignored.
+  assert.ok(agentReads <= 2, `read the agent list ${agentReads} times`);
+  assert.equal(reads, 3);
+  assert.deepEqual(h.sleeps, [2000, 3000]);
+});
+
+test('wait-trace finds an agent past the first hundred', async (t) => {
+  const h = await connected(t);
+  for (let i = 0; i < 250; i++) h.fake.agents.push({ id: `a${i}`, serviceName: `svc-${i}`, lastTraceAt: null });
+  h.fake.addTrace('svc-230', { title: 'x' });
+  const r = await h.go(['wait-trace', '--service', 'svc-230', '--timeout', '10']);
+  assert.equal(r.last.status, 'received');
+  const t2 = await h.go(['traces', '--service', 'svc-249']);
+  assert.equal(t2.last.agent.id, 'a249');
+  assert.equal(t2.last.agentsListComplete, undefined);
+});
+
+test('wait-trace honors Retry-After on a 429 and keeps waiting', async (t) => {
+  const h = await connected(t);
+  h.fake.addTrace('support-bot', { title: 'x' });
+  h.fake.failNext.push({ route: '/public/setup/traces', status: 429, code: 'RATE_LIMIT_EXCEEDED', retryAfter: 17 });
+  const r = await h.go(['wait-trace', '--service', 'support-bot', '--timeout', '60']);
+  assert.equal(r.last.status, 'received');
+  assert.deepEqual(h.sleeps, [17000]);
+});
+
+test('wait-trace leaves a clock-skew margin before --since', async (t) => {
+  const h = await connected(t);
+  const since = '2026-12-08T10:00:00.000Z';
+  h.fake.addTrace('support-bot', { receivedAt: '2026-12-08T09:58:00.000Z', title: 'older than the margin' });
+  const miss = await h.go(['wait-trace', '--service', 'support-bot', '--timeout', '3', '--since', since]);
+  assert.equal(miss.last.status, 'timeout');
+  h.fake.addTrace('support-bot', { receivedAt: '2026-12-08T09:59:30.000Z', title: 'inside the margin' });
+  const hit = await h.go(['wait-trace', '--service', 'support-bot', '--timeout', '3', '--since', since]);
+  assert.equal(hit.last.status, 'received');
+  assert.equal(hit.last.since, '2026-12-08T09:59:00.000Z');
+});

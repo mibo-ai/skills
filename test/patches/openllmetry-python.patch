@@ -1,8 +1,8 @@
 diff --git a/main.py b/main.py
-index 4899501..f64fa5f 100644
+index 4899501..2395827 100644
 --- a/main.py
 +++ b/main.py
-@@ -2,6 +2,17 @@ import json
+@@ -2,6 +2,18 @@ import json
  import os
  
  from openai import OpenAI
@@ -10,17 +10,18 @@ index 4899501..f64fa5f 100644
 +from traceloop.sdk import Traceloop
 +from traceloop.sdk.decorators import tool, workflow
 +
-+Traceloop.init(
-+    app_name="openllmetry-agent",
-+    exporter=OTLPSpanExporter(
-+        endpoint=os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces"),
-+        headers={"x-api-key": os.environ["MIBO_API_KEY"]},
-+    ),
-+)
++if os.environ.get("MIBO_API_KEY"):
++    Traceloop.init(
++        app_name="openllmetry-agent",
++        exporter=OTLPSpanExporter(
++            endpoint=os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces"),
++            headers={"x-api-key": os.environ["MIBO_API_KEY"]},
++        ),
++    )
  
  client = OpenAI(base_url=os.environ["OPENAI_BASE_URL"], api_key=os.environ["OPENAI_API_KEY"])
  
-@@ -21,10 +32,12 @@ TOOLS = [
+@@ -21,10 +33,12 @@ TOOLS = [
  ]
  
  

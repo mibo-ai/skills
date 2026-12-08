@@ -1,23 +1,29 @@
 diff --git a/main.mjs b/main.mjs
-index 0114c9a..85d418d 100644
+index 0114c9a..2079757 100644
 --- a/main.mjs
 +++ b/main.mjs
-@@ -1,7 +1,21 @@
+@@ -1,7 +1,27 @@
 -import { generateText, tool, stepCountIs } from 'ai';
 +import { generateText, tool, stepCountIs, registerTelemetry } from 'ai';
 +import { OpenTelemetry } from '@ai-sdk/otel';
 +import { NodeSDK } from '@opentelemetry/sdk-node';
++import { BatchSpanProcessor } from '@opentelemetry/sdk-trace';
 +import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
  import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
  import { z } from 'zod';
  
 +const sdk = new NodeSDK({
 +  serviceName: 'vercel-ai-agent',
-+  traceExporter: new OTLPTraceExporter({
-+    url: process.env.MIBO_OTLP_TRACES_ENDPOINT ?? 'https://api.mibo-ai.com/public/traces',
-+    headers: { 'x-api-key': process.env.MIBO_API_KEY ?? '' },
-+    timeoutMillis: 10_000,
-+  }),
++  // Without a key there is no Mibo exporter, and the SDK must not fall back to its default one.
++  spanProcessors: process.env.MIBO_API_KEY
++    ? [new BatchSpanProcessor({
++        exporter: new OTLPTraceExporter({
++          url: process.env.MIBO_OTLP_TRACES_ENDPOINT ?? 'https://api.mibo-ai.com/public/traces',
++          headers: { 'x-api-key': process.env.MIBO_API_KEY },
++          timeoutMillis: 10_000,
++        }),
++      })]
++    : [],
 +});
 +sdk.start();
 +registerTelemetry(new OpenTelemetry());
@@ -25,7 +31,7 @@ index 0114c9a..85d418d 100644
  const provider = createOpenAICompatible({
    name: 'fake',
    baseURL: process.env.OPENAI_BASE_URL,
-@@ -12,6 +26,7 @@ const { text } = await generateText({
+@@ -12,6 +32,7 @@ const { text } = await generateText({
    model: provider('fake-model'),
    prompt: 'Where is order A-1001?',
    stopWhen: stepCountIs(5),
@@ -33,17 +39,18 @@ index 0114c9a..85d418d 100644
    tools: {
      get_order_status: tool({
        description: 'Look up the status of an order.',
-@@ -21,3 +36,4 @@ const { text } = await generateText({
+@@ -21,3 +42,4 @@ const { text } = await generateText({
    },
  });
  console.log(text);
 +await sdk.shutdown();
 diff --git a/package.json b/package.json
-index ce55f5e..553d90f 100644
+index ce55f5e..abbfbb0 100644
 --- a/package.json
 +++ b/package.json
-@@ -1,2 +1,3 @@
+@@ -1,2 +1,4 @@
  { "name": "sample-vercel-ai-node", "private": true, "type": "module", "version": "0.0.0",
 -  "dependencies": { "ai": "7.1.2", "@ai-sdk/openai-compatible": "3.0.101", "zod": "4.6.7" } }
 +  "dependencies": { "ai": "7.1.2", "@ai-sdk/openai-compatible": "3.0.101", "zod": "4.6.7",
-+    "@ai-sdk/otel": "1.0.192", "@opentelemetry/sdk-node": "0.301.2", "@opentelemetry/exporter-trace-otlp-proto": "0.301.2" } }
++    "@ai-sdk/otel": "1.0.192", "@opentelemetry/sdk-node": "0.301.2", "@opentelemetry/exporter-trace-otlp-proto": "0.301.2",
++    "@opentelemetry/sdk-trace": "3.1.1" } }

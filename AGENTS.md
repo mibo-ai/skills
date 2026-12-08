@@ -17,7 +17,7 @@ This repository is public. Nothing private may enter it: no private repository n
 - `test/fake-model/`: dependency-free OpenAI-compatible fake model server driven by a JSON scenario.
 - `test/samples/`: small uninstrumented agents, one per SDK or route. Each has its own README and lockfile.
 - `test/run-samples.mjs`: starts the fake model and runs every sample.
-- `test/fake-otlp/`: loopback stand-in for Mibo's trace intake. It decodes OTLP protobuf, OTLP JSON and the custom JSON body, with no dependencies.
+- `test/fake-otlp/`: loopback stand-in for Mibo's trace intake. It decodes OTLP protobuf, OTLP JSON and the custom JSON body, with no dependencies. With an API key it applies Mibo's intake rules: valid IDs, a configured service name, and message content only at the keys and roles Mibo reads.
 - `test/patches/<sample>.patch`: the reference patch for one sample. It applies the matching `mibo-instrument` reference.
 - `test/run-instrumented.mjs`: the L3 proof. Applies each patch to a copy of its sample, runs it and asserts the trace.
 

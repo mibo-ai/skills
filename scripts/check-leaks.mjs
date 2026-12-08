@@ -29,8 +29,8 @@ export const rules = [
     find: (l) =>
       (l.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g) ?? []).filter((e) => {
         const [local, domain] = e.toLowerCase().split('@');
-        // A package spec such as pkg@1.2.3 has no letters in its last label, so it is not an address.
-        if (!/\.[a-z]{2,}$/.test(domain)) return false;
+        // A package spec such as pkg@1.2.3 has a domain that starts with a number. No real domain does.
+        if (/^\d+\./.test(domain)) return false;
         return !ALLOWED_EMAIL_DOMAINS.includes(domain) && !local.includes('noreply') && !local.includes('no-reply');
       }),
   },

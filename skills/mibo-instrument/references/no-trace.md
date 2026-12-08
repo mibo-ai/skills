@@ -35,7 +35,11 @@ Run `node scripts/mibo.mjs traces --service <name>`, with `MIBO_API_URL` set onl
 | 402 `SUBSCRIPTION_REQUIRED` | The workspace is read-only | The owner changes the plan |
 | 403 `UNVERIFIED_TRACE_LIMIT_REACHED` | The owner's email is unverified and 1,000 traces are stored | The owner verifies the email |
 | 413 | The request is over 10 MB | Lower the batch size |
-| 429 | Rate limit | Wait and retry. Keep the default retry. |
+| 429 `RATE_LIMIT_EXCEEDED` | The key sent more than 1,000 requests a minute, or the address had too many failed authentications | Wait. The exporter retries it. Lower the export rate when it repeats. |
+| 429 `TRACE_LIMIT_REACHED` on the JSON API, 403 `TRACE_LIMIT_REACHED` on OTLP | The plan's monthly trace quota is used. OTLP answers 403 because exporters retry every 429. | Do not retry. The owner changes the plan or waits for the next period. Updates to an existing trace still work. |
+| 400 `SERVICE_NAME_REQUIRED` | JSON API only. No `serviceName`, and the workspace does not have exactly one active agent | Send `serviceName` |
+| 400 `CUSTOM_API_PLATFORM_NOT_FOUND` | JSON API only. A `platformId`, or a restricted key's scope, matched no allowed agent | Remove `platformId`, or use a workspace key and `serviceName` |
+| 503 `INGEST_PAUSED` | Maintenance. The exporter retries it | Wait and retry |
 
 ## 3. Service name
 

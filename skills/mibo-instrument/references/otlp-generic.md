@@ -17,7 +17,7 @@ Every OpenTelemetry route below follows these rules. Long form: https://docs.mib
 ## The key rule
 
 The workspace key lives in `.env` as `MIBO_API_KEY`. Do not read that file and do not copy the value into a source file, a compose file or a header variable.
-Write code that reads `MIBO_API_KEY` from the environment, so the app's own `.env` loading supplies it. Add `MIBO_API_KEY=` with no value to `.env.example` when the project has one. When the project does not load `.env`, tell the user where the app gets its environment and ask them to add the variable there.
+Write code that reads `MIBO_API_KEY` from the environment with a safe default, so the app's own `.env` loading supplies it. When the variable is unset, skip the Mibo exporter and let the agent run untraced. Never index the variable in a way that raises, and never change what the agent does. Add `MIBO_API_KEY=` with no value to `.env.example` when the project has one. When the project does not load `.env`, tell the user where the app gets its environment and ask them to add the variable there.
 
 ## Service name
 

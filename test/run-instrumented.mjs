@@ -22,7 +22,7 @@ const INPUT = 'Where is order A-1001?';
 const OUTPUT = 'Order A-1001 has shipped.';
 const TOOL = 'get_order_status';
 
-const COLLECTOR_IMAGE = 'otel/opentelemetry-collector:latest';
+const COLLECTOR_IMAGE = 'otel/opentelemetry-collector:0.165.0';
 const PY = { install: ['uv', 'sync', '-q'], run: ['uv', 'run', '--no-sync', 'python', 'main.py'] };
 const NODE = { install: ['npm', 'install', '--silent', '--no-audit', '--no-fund'], run: ['node', 'main.mjs'] };
 
@@ -43,8 +43,9 @@ const samples = [
     env: { TRACELOOP_TRACE_CONTENT: 'true', TRACELOOP_TELEMETRY: 'false' },
     hiddenWith: [{ TRACELOOP_TRACE_CONTENT: 'false' }] },
   { name: 'langsmith-python', service: 'langsmith-agent', reference: 'langsmith-otel.md', ...PY,
-    env: { LANGSMITH_TRACING: 'true', LANGSMITH_TRACING_MODE: 'otel' },
-    hiddenWith: [{ LANGSMITH_HIDE_INPUTS: 'true', LANGSMITH_HIDE_OUTPUTS: 'true' }] },
+    // No hiddenWith: with LANGSMITH_HIDE_* on, LangSmith still exports `{}` as the prompt and completion, which Mibo's
+    // content rule counts as text. The hidden-trace claim is therefore not proven for this route.
+    env: { LANGSMITH_TRACING: 'true', LANGSMITH_TRACING_MODE: 'otel' } },
   // The Collector route reuses the OpenAI Python sample and its patch. The agent exports to a Collector built from the
   // reference's YAML, and the Collector fans out to a Mibo stand-in and to a second backend.
   { name: 'collector', sample: 'openai-python', patch: 'openai-python', service: 'openai-python-agent', reference: 'collector.md', ...PY,
@@ -114,7 +115,7 @@ const portOpen = (port) => new Promise((resolve) => {
 });
 
 function agentEnv(s, model, proxy, endpoint, extra) {
-  return {
+  const env = {
     ...process.env,
     OPENAI_BASE_URL: `http://127.0.0.1:${model.port}/v1`,
     OPENAI_API_KEY: 'dummy-key',
@@ -128,8 +129,8 @@ function agentEnv(s, model, proxy, endpoint, extra) {
     https_proxy: proxy.url,
     NO_PROXY: '127.0.0.1,localhost',
     no_proxy: '127.0.0.1,localhost',
-    ...extra,
   };
+  return withOverrides(env, extra);
 }
 
 function withOverrides(base, overrides) {
@@ -208,12 +209,14 @@ const only = process.argv.slice(2);
 let failed = 0;
 const facts = { tool: TOOL, input: INPUT, output: OUTPUT };
 
-function assertTrace(problems, label, exports, service) {
+function assertTrace(problems, label, exports, service, requests, encoding) {
   const sum = summarize(exports, facts);
+  const wrong = requests.filter((q) => q.encoding !== encoding);
+  if (wrong.length) problems.push(`${label}: expected ${encoding} exports, got ${[...new Set(wrong.map((q) => q.encoding))].join(', ')}`);
   if (sum.services.length !== 1 || sum.services[0] !== service) problems.push(`${label}: service names ${JSON.stringify(sum.services)}, expected ${service}`);
-  if (!sum.hasInput) problems.push(`${label}: user message missing from the trace`);
-  if (!sum.hasOutput) problems.push(`${label}: final reply missing from the trace`);
-  if (!sum.toolStep) problems.push(`${label}: no tool step in the trace`);
+  if (!sum.hasInput) problems.push(`${label}: no user message at a key Mibo reads`);
+  if (!sum.hasOutput) problems.push(`${label}: no final reply at a key Mibo reads`);
+  if (!sum.toolStep) problems.push(`${label}: no tool call with a call ID`);
   const roots = new Set(exports.flatMap((e) => e.spans).filter((sp) => !sp.parentSpanId).map((sp) => sp.traceId || 'custom'));
   if (roots.size !== 1) problems.push(`${label}: expected one trace with one root, got ${roots.size} roots`);
 }
@@ -258,7 +261,7 @@ for (const s of samples.filter((x) => only.length === 0 || only.includes(x.name)
           expectOk(c.r);
           for (const [label, rec] of [['mibo backend', c.mibo], ['other backend', c.other]]) {
             if (rec.exports.length === 0) problems.push(`${label} received nothing through the Collector`);
-            else assertTrace(problems, label, rec.exports, s.service);
+            else assertTrace(problems, label, rec.exports, s.service, rec.requests, 'protobuf');
           }
           if (!c.mibo.requests.every((q) => q.hasKey)) problems.push('the Collector sent no x-api-key to the Mibo backend');
           if (c.mibo.requests.some((q) => q.status !== 200)) problems.push(`Mibo backend refused an export: ${JSON.stringify(c.mibo.requests)}`);
@@ -269,16 +272,22 @@ for (const s of samples.filter((x) => only.length === 0 || only.includes(x.name)
         if (otlp.requests.length === 0) problems.push(`no export reached the receiver. stderr: ${r.stderr.slice(-600)}`);
         if (otlp.requests.some((q) => q.status !== 200)) problems.push(`receiver refused an export: ${JSON.stringify(otlp.requests)}`);
         if (s.custom && otlp.requests.some((q) => q.requestId === undefined)) problems.push('custom export sent no x-request-id');
-        assertTrace(problems, 'trace', otlp.exports, s.service);
+        assertTrace(problems, 'trace', otlp.exports, s.service, otlp.requests, s.custom ? 'custom-json' : 'protobuf');
 
         // The reference claims that the content setting matters. Prove it: the changed run exports spans without content.
         for (const override of s.hiddenWith ?? []) {
           const { otlp: bare } = await runOnce(s, dir, { model, proxy, extra: withOverrides(s.env, override) });
           const bareSum = summarize(bare.exports, facts);
           const label = Object.keys(override).join('+');
-          if (bareSum.hasInput || bareSum.hasOutput) problems.push(`with ${label} changed the trace still carried content`);
+          if (bareSum.hasAnyContent) problems.push(`with ${label} changed the trace still carried content`);
           if (bareSum.spanCount === 0) problems.push(`with ${label} changed no spans were exported at all`);
         }
+      }
+      if (!s.collector) {
+        // A missing key must leave the agent working and untraced.
+        const { r, otlp } = await runOnce(s, dir, { model, proxy, extra: { ...s.env, MIBO_API_KEY: null } });
+        expectOk(r);
+        if (otlp.requests.length) problems.push('an export was sent although MIBO_API_KEY was unset');
       }
       if (proxy.hits.length) problems.push(`the agent tried to reach other hosts: ${[...new Set(proxy.hits)].join(', ')}`);
     }

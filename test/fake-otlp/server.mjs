@@ -151,35 +151,148 @@ export function decodeCustom(body) {
   };
 }
 
-// ---------- assertions over decoded exports ----------
+// ---------- what Mibo's ingest sees ----------
 
-// Every string a span carries, including nested message parts and events, so content checks do not depend on one dialect.
-export function strings(value, out = []) {
-  if (typeof value === 'string') {
-    out.push(value);
-    // Message attributes often arrive as JSON text. Look inside it too.
-    if (/^\s*[[{]/.test(value)) {
-      try { strings(JSON.parse(value), out); } catch { /* plain text */ }
+// This mirrors the rules Mibo applies, so a trace that passes here would be visible there. Content counts only at the
+// keys each dialect is mapped from, with the roles Mibo requires: a user message for input, an assistant message for
+// output. Text in an arbitrary attribute does not count. A redacted placeholder is no content.
+const REDACTED = '__REDACTED__';
+const isText = (v) => typeof v === 'string' && v.trim() !== '' && v !== REDACTED;
+const parseJson = (v) => {
+  if (typeof v !== 'string') return v;
+  try { return JSON.parse(v); } catch { return v; }
+};
+
+// One message: { role, parts: [...] } or { role, content: "text" }. Returns { role, text, media }.
+function readMessage(m) {
+  if (!m || typeof m !== 'object') return null;
+  let text = '';
+  let media = false;
+  if (Array.isArray(m.parts)) {
+    for (const p of m.parts) {
+      if (p?.type === 'blob' || p?.type === 'file' || p?.type === 'uri') media = true;
+      else if (p?.type === 'text' || p?.type === undefined) text += isText(p?.content) ? p.content : isText(p?.text) ? p.text : '';
     }
-  } else if (Array.isArray(value)) value.forEach((v) => strings(v, out));
-  else if (value && typeof value === 'object') Object.values(value).forEach((v) => strings(v, out));
+  } else if (isText(m.content)) text = m.content;
+  return { role: m.role, text, media };
+}
+
+const messagesOf = (value) => {
+  const v = parseJson(value);
+  return (Array.isArray(v) ? v : []).map(readMessage).filter(Boolean);
+};
+
+// Indexed attributes such as llm.input_messages.0.message.content or gen_ai.prompt.0.content.
+function indexed(attrs, prefix, roleKey, textKey) {
+  const out = [];
+  for (let i = 0; i < 64; i++) {
+    const role = attrs[`${prefix}.${i}.${roleKey}`];
+    const text = attrs[`${prefix}.${i}.${textKey}`];
+    if (role === undefined && text === undefined) break;
+    out.push({ role, text: isText(text) ? text : '', media: false });
+  }
   return out;
 }
 
-const TOOL_NAME_KEYS = ['gen_ai.tool.name', 'tool.name', 'traceloop.entity.name'];
+function spanContent(span) {
+  const sources = [span.attributes, ...span.events.map((e) => e.attributes ?? {})];
+  const input = [];
+  const output = [];
+  for (const a of sources) {
+    for (const m of messagesOf(a['gen_ai.input.messages'])) if (m.role === 'user' && (m.text || m.media)) input.push(m.text);
+    for (const m of messagesOf(a['gen_ai.output.messages'])) if (m.role === 'assistant' && (m.text || m.media)) output.push(m.text);
+    if (isText(a['gen_ai.prompt'])) input.push(a['gen_ai.prompt']);
+    if (isText(a['gen_ai.completion'])) output.push(a['gen_ai.completion']);
+    for (const m of indexed(a, 'gen_ai.prompt', 'role', 'content')) if (m.role === 'user' && m.text) input.push(m.text);
+    for (const m of indexed(a, 'gen_ai.completion', 'role', 'content')) if (m.role === 'assistant' && m.text) output.push(m.text);
+    for (const m of indexed(a, 'llm.input_messages', 'message.role', 'message.content')) if (m.role === 'user' && m.text) input.push(m.text);
+    for (const m of indexed(a, 'llm.output_messages', 'message.role', 'message.content')) if (m.role === 'assistant' && m.text) output.push(m.text);
+    // Plain OpenInference values count on spans that are not tools, when they are text.
+    const kind = String(a['openinference.span.kind'] ?? '').toLowerCase();
+    if (kind && kind !== 'tool' && a['input.mime_type'] !== 'application/json') {
+      if (isText(a['input.value'])) input.push(a['input.value']);
+      if (isText(a['output.value'])) output.push(a['output.value']);
+    }
+  }
+  return { input, output };
+}
 
-export function summarize(exports, { tool, input, output }) {
+const TOOL_NAME_KEYS = ['gen_ai.tool.name', 'tool.name', 'ai.toolCall.name'];
+const TOOL_ID_KEYS = ['gen_ai.tool.call.id', 'tool_call.id', 'ai.toolCall.id'];
+
+// Tool calls Mibo can see: a tool span with its call ID, or a tool_call in a message with its ID.
+function spanToolCalls(span) {
+  const found = [];
+  const a = span.attributes;
+  const spanName = TOOL_NAME_KEYS.map((k) => a[k]).find(isText);
+  const spanId = TOOL_ID_KEYS.map((k) => a[k]).find(isText);
+  if (spanName) found.push({ name: spanName, id: spanId ?? '', via: 'span' });
+  const walk = (v) => {
+    if (Array.isArray(v)) v.forEach(walk);
+    else if (v && typeof v === 'object') {
+      const name = v.type === 'tool_call' || v.id ? (v.name ?? v.function?.name) : undefined;
+      if (isText(name) && isText(v.id)) found.push({ name, id: v.id, via: 'message' });
+      Object.values(v).forEach(walk);
+    }
+  };
+  for (const k of ['gen_ai.output.messages', 'gen_ai.input.messages', 'gen_ai.completion']) walk(parseJson(a[k]));
+  for (let i = 0; i < 16; i++) {
+    for (let j = 0; j < 16; j++) {
+      const base = `llm.output_messages.${i}.message.tool_calls.${j}.tool_call`;
+      const name = a[`${base}.function.name`];
+      if (name !== undefined) found.push({ name, id: a[`${base}.id`] ?? '', via: 'message' });
+    }
+  }
+  return found;
+}
+
+export function analyze(exports) {
   const spans = exports.flatMap((e) => e.spans);
-  const texts = spans.flatMap((s) => [...strings(s.attributes), ...s.events.flatMap((e) => strings(e.attributes))]);
-  const toolSpan = spans.find((s) => TOOL_NAME_KEYS.some((k) => s.attributes[k] === tool) || s.name.includes(tool));
-  const toolInMessages = texts.some((t) => t.includes(tool) && /tool_call|tool_calls|function/.test(t));
+  const contents = spans.map(spanContent);
   return {
     services: [...new Set(spans.map((s) => s.service))],
     spanCount: spans.length,
-    hasInput: texts.some((t) => t.includes(input)),
-    hasOutput: texts.some((t) => t.includes(output)),
-    toolStep: toolSpan ? `span:${toolSpan.name}` : toolInMessages ? 'message-part' : null,
+    inputTexts: contents.flatMap((c) => c.input),
+    outputTexts: contents.flatMap((c) => c.output),
+    hasInput: contents.some((c) => c.input.length > 0),
+    hasOutput: contents.some((c) => c.output.length > 0),
+    toolCalls: spans.flatMap(spanToolCalls),
   };
+}
+
+// The facts a run must show. A false return names what is missing, so a failure message is useful.
+export function summarize(exports, { tool, input, output }) {
+  const a = analyze(exports);
+  const call = a.toolCalls.find((c) => c.name === tool && c.id);
+  return {
+    services: a.services,
+    spanCount: a.spanCount,
+    hasInput: a.inputTexts.some((t) => t.includes(input)),
+    hasOutput: a.outputTexts.some((t) => t.includes(output)),
+    hasAnyContent: a.hasInput || a.hasOutput,
+    toolStep: call ? `${call.via}:${call.id}` : null,
+  };
+}
+
+// ---------- intake rules ----------
+
+const HEX_ID = (n) => new RegExp(`^[0-9a-f]{${n}}$`);
+const validId = (v, n) => HEX_ID(n).test(v) && !/^0+$/.test(v);
+const UNCONFIGURED = /^\s*$|^unknown_service(:.*)?$/;
+
+// Returns a problem string, or null when the export would be accepted.
+function intakeProblem(decoded, { otlp }) {
+  if (decoded.spans.length === 0) return 'the export has no spans';
+  for (const sp of decoded.spans) {
+    if (otlp) {
+      if (!validId(sp.traceId, 32)) return `invalid traceId "${sp.traceId}"`;
+      if (!validId(sp.spanId, 16)) return `invalid spanId "${sp.spanId}"`;
+      if (sp.parentSpanId !== '' && !validId(sp.parentSpanId, 16)) return `invalid parentSpanId "${sp.parentSpanId}"`;
+    }
+    if (UNCONFIGURED.test(sp.service)) return "OTLP traces need the 'service.name' resource attribute (OTLP_SERVICE_NAME_REQUIRED)";
+    if (Buffer.byteLength(sp.service) > 2560 || sp.service.includes('\0')) return 'service name too long or holds a NUL byte';
+  }
+  return null;
 }
 
 // ---------- server ----------
@@ -193,7 +306,8 @@ function inflate(buf, encoding) {
   return buf;
 }
 
-export async function startFakeOtlp({ apiKey } = {}) {
+// `strict` applies Mibo's intake rules: valid IDs and a configured service name. The stand-in for another backend does not.
+export async function startFakeOtlp({ apiKey, strict = Boolean(apiKey) } = {}) {
   const recv = { requests: [], exports: [], close: null };
   const server = createServer((req, res) => {
     const chunks = [];
@@ -226,6 +340,8 @@ export async function startFakeOtlp({ apiKey } = {}) {
             record.encoding = 'custom-json';
           } else return fail(400, 'JSON body is neither OTLP nor the custom shape');
         } else return fail(415, `unsupported content type ${type}`);
+        const problem = strict ? intakeProblem(decoded, { otlp: record.encoding !== 'custom-json' }) : null;
+        if (problem) return fail(400, problem);
         recv.exports.push(decoded);
         record.status = 200;
         res.writeHead(200, { 'content-type': type.includes('json') ? 'application/json' : 'application/x-protobuf' });

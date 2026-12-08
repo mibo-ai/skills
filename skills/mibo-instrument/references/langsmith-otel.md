@@ -20,15 +20,17 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
 provider = TracerProvider(resource=Resource.create({"service.name": "<confirmed-service-name>"}))
-provider.add_span_processor(
-    BatchSpanProcessor(
-        OTLPSpanExporter(
-            endpoint=os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces"),
-            headers={"x-api-key": os.environ["MIBO_API_KEY"]},
-            timeout=10,
+mibo_key = os.environ.get("MIBO_API_KEY")
+if mibo_key:
+    provider.add_span_processor(
+        BatchSpanProcessor(
+            OTLPSpanExporter(
+                endpoint=os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces"),
+                headers={"x-api-key": mibo_key},
+                timeout=10,
+            )
         )
     )
-)
 trace.set_tracer_provider(provider)
 ```
 
@@ -57,7 +59,7 @@ LangSmith's own `OTEL_EXPORTER_OTLP_ENDPOINT` expects a base URL. Pass the Mibo 
 
 ## Content capture
 
-Remove `LANGSMITH_HIDE_INPUTS` and `LANGSMITH_HIDE_OUTPUTS` when they are true. The sample test proves that setting both to true leaves the trace without content. Mibo reads `gen_ai.prompt` and `gen_ai.completion`, including LangChain message JSON.
+Remove `LANGSMITH_HIDE_INPUTS` and `LANGSMITH_HIDE_OUTPUTS` when they are true. This is not proven here: with both set to true, LangSmith still exports `{}` as the prompt and completion, which Mibo's content rule counts as text. Check the dashboard after any change, because a trace may arrive with empty content and still count as captured. Mibo reads `gen_ai.prompt` and `gen_ai.completion`, including LangChain message JSON.
 
 ## Service name
 

@@ -65,14 +65,54 @@ test('the intake accepts protobuf, OTLP JSON, gzip and the custom body, and reje
   assert.equal(o.exports.length, 4, 'refused requests store nothing');
 });
 
-test('summarize finds content in nested JSON text and a tool step in a span or a message part', () => {
-  const messages = JSON.stringify([{ role: 'user', parts: [{ type: 'text', content: INPUT.input }] }]);
-  const reply = JSON.stringify([{ role: 'assistant', parts: [{ type: 'tool_call', name: INPUT.tool }, { type: 'text', content: INPUT.output }] }]);
-  const base = { traceId: 't', spanId: 's', parentSpanId: '', events: [], service: 'svc', resource: {} };
-  const viaMessage = summarize([{ spans: [{ ...base, name: 'chat', attributes: { a: messages, b: reply } }] }], INPUT);
-  assert.deepEqual([viaMessage.hasInput, viaMessage.hasOutput, viaMessage.toolStep], [true, true, 'message-part']);
-  const viaSpan = summarize([{ spans: [{ ...base, name: 'execute_tool get_order_status', attributes: {} }] }], INPUT);
-  assert.equal(viaSpan.toolStep, 'span:execute_tool get_order_status');
-  const empty = summarize([{ spans: [{ ...base, name: 'chat', attributes: { 'gen_ai.operation.name': 'chat' } }] }], INPUT);
-  assert.deepEqual([empty.hasInput, empty.hasOutput, empty.toolStep], [false, false, null]);
+const base = { traceId: 'a'.repeat(32), spanId: 'b'.repeat(16), parentSpanId: '', events: [], service: 'svc', resource: {} };
+const span = (name, attributes, extra = {}) => ({ ...base, name, attributes, ...extra });
+
+test('content counts only at keys Mibo maps, with the right role', () => {
+  const user = JSON.stringify([{ role: 'user', parts: [{ type: 'text', content: INPUT.input }] }]);
+  const assistant = JSON.stringify([{ role: 'assistant', parts: [{ type: 'text', content: INPUT.output }] }]);
+  const ok = summarize([{ spans: [span('chat', { 'gen_ai.input.messages': user, 'gen_ai.output.messages': assistant })] }], INPUT);
+  assert.deepEqual([ok.hasInput, ok.hasOutput], [true, true]);
+
+  // Same text in an unrelated attribute, or under the wrong role, is not content.
+  const stray = summarize([{ spans: [span('chat', { 'my.debug': INPUT.input + INPUT.output, 'gen_ai.input.messages': assistant, 'gen_ai.output.messages': user })] }], INPUT);
+  assert.deepEqual([stray.hasInput, stray.hasOutput, stray.hasAnyContent], [false, false, false]);
+
+  // A redacted placeholder and whitespace are no content. Indexed OpenInference messages are.
+  const hidden = summarize([{ spans: [span('x', { 'input.value': '__REDACTED__', 'openinference.span.kind': 'LLM', 'gen_ai.prompt': '  ' })] }], INPUT);
+  assert.equal(hidden.hasAnyContent, false);
+  const oi = summarize([{ spans: [span('x', { 'llm.input_messages.0.message.role': 'user', 'llm.input_messages.0.message.content': INPUT.input })] }], INPUT);
+  assert.equal(oi.hasInput, true);
+});
+
+test('a tool step needs the tool name and a call ID', () => {
+  const noId = summarize([{ spans: [span('execute_tool', { 'gen_ai.tool.name': INPUT.tool })] }], INPUT);
+  assert.equal(noId.toolStep, null);
+  const spanId = summarize([{ spans: [span('execute_tool', { 'gen_ai.tool.name': INPUT.tool, 'gen_ai.tool.call.id': 'call_1' })] }], INPUT);
+  assert.equal(spanId.toolStep, 'span:call_1');
+  const part = JSON.stringify([{ role: 'assistant', parts: [{ type: 'tool_call', name: INPUT.tool, id: 'call_2', arguments: {} }] }]);
+  assert.equal(summarize([{ spans: [span('chat', { 'gen_ai.output.messages': part })] }], INPUT).toolStep, 'message:call_2');
+  const named = summarize([{ spans: [span(INPUT.tool, {})] }], INPUT);
+  assert.equal(named.toolStep, null, 'a span name alone is not a tool call');
+});
+
+test('the strict intake refuses bad IDs and unconfigured service names, the plain one does not', async (t) => {
+  const strict = await startFakeOtlp({ apiKey: 'k' });
+  const plain = await startFakeOtlp();
+  t.after(async () => { await strict.close(); await plain.close(); });
+  const mk = (service, ids = {}) => {
+    const resource = ld(1, ld(1, Buffer.concat([str(1, 'service.name'), ld(2, str(1, service))])));
+    const span = Buffer.concat([ld(1, ids.trace ?? Buffer.alloc(16, 1)), ld(2, ids.span ?? Buffer.alloc(8, 2)), ...(ids.parent ? [ld(4, ids.parent)] : []), str(5, 'chat')]);
+    return ld(1, Buffer.concat([resource, ld(2, ld(2, span))]));
+  };
+  const h = { 'content-type': 'application/x-protobuf', 'x-api-key': 'k' };
+  assert.equal(await post(strict, '/public/traces', mk('svc'), h), 200);
+  assert.equal(await post(strict, '/public/traces', mk('svc', { trace: Buffer.alloc(16, 0) }), h), 400);
+  assert.equal(await post(strict, '/public/traces', mk('svc', { span: Buffer.alloc(8, 0) }), h), 400);
+  assert.equal(await post(strict, '/public/traces', mk('svc', { trace: Buffer.alloc(8, 1) }), h), 400);
+  assert.equal(await post(strict, '/public/traces', mk('svc', { parent: Buffer.alloc(4, 3) }), h), 400);
+  assert.equal(await post(strict, '/public/traces', mk('unknown_service'), h), 400);
+  assert.equal(await post(strict, '/public/traces', mk('unknown_service:node'), h), 400);
+  assert.equal(await post(strict, '/public/traces', mk(' '), h), 400);
+  assert.equal(await post(plain, '/public/traces', mk('unknown_service'), { 'content-type': 'application/x-protobuf' }), 200);
 });
