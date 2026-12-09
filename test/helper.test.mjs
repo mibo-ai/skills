@@ -64,7 +64,20 @@ async function setup(t, { git = true, gitignore = '.env\n.mibo/\n', fakeOptions 
   return { dir, fake, go, sleeps, captured, advance: (ms) => { clock += ms; }, p: (...s) => join(dir, ...s) };
 }
 
-const login = (h, extra = [], opts = {}) => h.go(['login', '--client', 'claude-code', ...extra], opts);
+const loginStart = (h, extra = [], opts = {}) => h.go(['login', '--client', 'claude-code', ...extra], opts);
+
+// The whole flow as an agent runs it: login returns the approval line at once, then login --resume polls.
+// --client belongs to the first run only. --wait belongs to the resume only.
+async function login(h, extra = [], opts = {}) {
+  if (extra.includes('--resume')) return loginStart(h, extra, opts);
+  const wait = extra.indexOf('--wait');
+  const waitArgs = wait === -1 ? [] : extra.slice(wait, wait + 2);
+  const rest = wait === -1 ? extra : [...extra.slice(0, wait), ...extra.slice(wait + 2)];
+  const first = await loginStart(h, rest, opts);
+  if (first.last?.status !== 'waiting') return first;
+  const second = await h.go(['login', '--resume', ...waitArgs], opts);
+  return { ...second, lines: [...first.lines, ...second.lines], out: first.out + second.out };
+}
 
 // Login, then the user's answer in a separate run. Returns the confirm result with the login result attached.
 async function connect(h, extra = [], answer = 'yes') {
@@ -113,19 +126,27 @@ test('login parks credentials in pending.json and writes nothing else; confirm y
   assert.equal(h.fake.requests.filter((q) => q.method === 'DELETE').length, 0);
 });
 
-test('login finishes in under two minutes even when nobody approves', async (t) => {
+test('login returns the approval line at once without polling; --resume does not print it again', async (t) => {
   const h = await setup(t);
-  const r = await login(h);
-  assert.equal(r.last.status, 'waiting');
+  const first = await loginStart(h);
+  assert.equal(first.last.status, 'waiting');
+  assert.equal(first.lines.filter((x) => x.event === 'approval').length, 1);
+  assert.equal(h.sleeps.length, 0);
+  assert.equal(h.fake.requests.filter((q) => q.path === '/public/setup/authorizations/token').length, 0);
+  const second = await h.go(['login', '--resume', '--wait', '12']);
+  assert.equal(second.last.status, 'waiting');
+  assert.equal(second.lines.filter((x) => x.event === 'approval').length, 0);
   assert.ok(h.sleeps.reduce((a, b) => a + b, 0) < 120000);
+  assert.equal(h.fake.requests.filter((q) => q.path === '/public/setup/authorizations').length, 1);
 });
 
 test('--wait must be a whole number in range', async (t) => {
   const h = await setup(t);
   for (const bad of ['abc', '1e3', '0', '116', '-5', '']) {
-    const r = await login(h, ['--wait', bad]);
+    const r = await loginStart(h, ['--resume', '--wait', bad]);
     assert.equal(r.last.error.code, 'USAGE', bad);
   }
+  assert.equal((await loginStart(h, ['--wait', '10'])).last.error.code, 'USAGE', 'plain login takes no --wait');
   assert.equal(h.fake.requests.length, 0);
 });
 
@@ -187,7 +208,7 @@ test('transient errors and rate limits during polling are retried', async (t) =>
 
 test('a login that is not approved in time keeps a 0600 device file and --resume continues it', async (t) => {
   const h = await setup(t);
-  const first = await login(h, ['--wait', '12']);
+  const first = await loginStart(h);
   assert.equal(first.last.status, 'waiting');
   assert.equal(mode(h.p('.mibo', 'device.json')), 0o600);
   const starts = () => h.fake.requests.filter((q) => q.path === '/public/setup/authorizations').length;
@@ -198,6 +219,16 @@ test('a login that is not approved in time keeps a 0600 device file and --resume
   assert.equal(starts(), 1, 'the second run resumed the same request');
   assert.equal(existsSync(h.p('.mibo', 'device.json')), false);
   assert.equal((await login(h, ['--resume'])).last.error.code, 'PENDING_EXISTS');
+});
+
+test('--resume sends the client stored by the first login, not its own flag', async (t) => {
+  const h = await setup(t);
+  await loginStart(h, ['--client', 'codex']);
+  h.fake.approve();
+  const r = await h.go(['login', '--resume']);
+  assert.equal(r.last.status, 'pending-confirmation');
+  assert.equal(JSON.parse(readFileSync(h.p('.mibo', 'pending.json'), 'utf8')).client, 'codex');
+  assert.equal(h.fake.requests.find((q) => q.path === '/public/setup/authorizations').body.client, 'codex');
 });
 
 test('--resume without saved state is an error', async (t) => {
@@ -906,9 +937,11 @@ test('the two-minute deadline counts the pre-flight requests', async (t) => {
     return realFetch(url, init);
   };
   // The fake clock starts near Date.now(), so elapsed time is the clock's advance since the run began.
-  const r = await login(h, [], { fetch: slow });
+  assert.equal((await loginStart(h, [], { fetch: slow })).last.status, 'waiting');
+  const before = h.fake.requests.length;
+  const r = await loginStart(h, ['--resume'], { fetch: slow });
   assert.equal(r.last.status, 'waiting');
-  const elapsed = h.sleeps.reduce((a, b) => a + b, 0) + 30000 * h.fake.requests.length;
+  const elapsed = h.sleeps.reduce((a, b) => a + b, 0) + 30000 * (h.fake.requests.length - before);
   assert.ok(elapsed <= 100000 + 30000, `elapsed ${elapsed}`);
   void start;
 });
@@ -983,8 +1016,15 @@ test('device.json is created exclusively and another login\'s file is never over
   mkdirSync(h.p('.mibo'));
   const other = JSON.stringify(planted({ origin: h.fake.origin }));
   writeFileSync(h.p('.mibo', 'device.json'), other, { mode: 0o600 });
-  const r = await login(h);
+  const foreign = JSON.stringify(planted({ origin: 'http://127.0.0.1:9' }));
+  writeFileSync(h.p('.mibo', 'device.json'), foreign, { mode: 0o600 });
+  const r = await loginStart(h);
   assert.equal(r.last.error.code, 'DEVICE_EXISTS');
+  assert.equal(readFileSync(h.p('.mibo', 'device.json'), 'utf8'), foreign);
+  writeFileSync(h.p('.mibo', 'device.json'), other, { mode: 0o600 });
+  const again = await loginStart(h);
+  assert.equal(again.last.status, 'waiting', 'a live request from this origin is shown again');
+  assert.equal(again.lines.filter((x) => x.event === 'approval').length, 1);
   assert.equal(readFileSync(h.p('.mibo', 'device.json'), 'utf8'), other);
   assert.equal(h.fake.requests.length, 0);
   // A foreign file that appears while this login polls survives this login's cleanup.
@@ -999,10 +1039,13 @@ test('device.json is created exclusively and another login\'s file is never over
   assert.equal(readFileSync(h.p('.mibo', 'device.json'), 'utf8'), other);
 });
 
-test('a live waiting login keeps its device file when the user starts another without --resume', async (t) => {
+test('a second login without --resume shows the same request again and starts no second one', async (t) => {
   const h = await setup(t);
-  assert.equal((await login(h, ['--wait', '6'])).last.status, 'waiting');
-  assert.equal((await login(h)).last.error.code, 'DEVICE_EXISTS');
+  const first = await loginStart(h);
+  const again = await loginStart(h);
+  assert.equal(again.last.status, 'waiting');
+  assert.equal(again.lines[0].userCode, first.lines[0].userCode);
+  assert.equal(h.fake.requests.filter((q) => q.path === '/public/setup/authorizations').length, 1);
   h.fake.approve();
   assert.equal((await login(h, ['--resume'])).last.status, 'pending-confirmation');
 });

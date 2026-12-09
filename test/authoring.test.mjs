@@ -319,6 +319,7 @@ test('enabling a paid test needs the cost class and a workspace test is refused'
   assert.equal(noClass.last.error.code, 'COST_CLASS_MISMATCH');
   const forged = await h.go(['test', 'enable', paid.id, '--version', '1', '--agent', agent.id, '--confirm-cost', 'ai_evaluations', '--approve', 'a'.repeat(64)]);
   assert.equal(forged.last.error.code, 'APPROVAL_MISMATCH');
+  assert.equal(JSON.stringify(forged.last).includes(dry.last.approvalDigest), false, 'the error never echoes the digest');
   assert.equal(h.fake.tests[0].status, 'DISABLED');
   assert.equal((await h.go(['test', 'enable', paid.id, '--version', '1', '--agent', agent.id, '--confirm-cost', 'ai_evaluations', '--approve', dry.last.approvalDigest])).last.status, 'ACTIVE');
   const shared = h.fake.addTest(agent.id, { scope: 'workspace' });
@@ -433,7 +434,7 @@ test('report shows the exact text first and sends only on the approval of that t
   assert.equal(h.fake.reports.length, 1);
   const posted = h.fake.requests.find((q) => q.path === '/public/setup/reports').body;
   assert.equal(posted.details, 'Step 1\nStep 2');
-  assert.equal(posted.skillVersion, '1.0.0');
+  assert.equal(posted.skillVersion, '1.0.1');
 });
 
 test('a report with a credential is refused locally, names the field and never prints the value', async (t) => {
@@ -648,6 +649,8 @@ test('a save is refused when the file changed after the validation the user appr
   h.file('one.json', more);
   const added = await h.go(['test', 'save', one, '--approve', digest, '--confirm-cost', 'ai_evaluations']);
   assert.equal(added.last.error.code, 'APPROVAL_MISMATCH');
+  assert.equal(JSON.stringify(added.last).includes(digest), false);
+  assert.equal(added.last.error.details, undefined, 'no digest of the changed tests is returned');
   const heavier = judged(agent.id);
   heavier.content.assertions.semantic.push({ type: 'quality_check', criteria: 'A second judged check' });
   h.file('one.json', heavier);

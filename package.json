@@ -1,5 +1,6 @@
 {
   "name": "mibo-skills",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "engines": {

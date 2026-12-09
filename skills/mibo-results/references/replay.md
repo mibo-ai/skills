@@ -7,7 +7,7 @@ A replay runs a test again on stored traces, through Mibo, without sending a new
 - Saved test: `replay <testId> --agent <ID>`. Add `--trace <id>,<id>` for chosen traces. Without it Mibo uses the agent's newest stored traces, at most 20.
 - Draft: write `{ "name": "...", "content": { ... }, "context": { ... } }` to a file, then `replay --draft <file> --agent <ID>`.
 - `--content none` returns statuses without trace text.
-- `--wait <seconds>` bounds the wait for a running replay. When `stillRunning` is true, continue with `replay-status <replayId>`.
+- `--wait <seconds>` bounds the wait for a running replay. When `stillRunning` is true, continue with `replay-status <replayId>`, where the replay ID is the `replayId` that `replay` returned.
 - `replay` prints a first line with `replayId`. A lost answer is retried with `--request-id <that id>`, which never starts a second replay.
 
 ## What it checks

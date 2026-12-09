@@ -18,7 +18,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '1.0.0';
+export const VERSION = '1.0.1';
 const PROD_API = 'https://api.mibo-ai.com';
 const PROD_APP = 'https://app.mibo-ai.com';
 const LOOPBACK = /^http:\/\/(127\.0\.0\.1|\[::1\]|localhost):([0-9]{1,5})$/;
@@ -444,7 +444,7 @@ const bearer = (token) => ({ authorization: `Bearer ${token}` });
 // ---------- context ----------
 
 function usage() {
-  return 'Usage: mibo.mjs <doctor|login|confirm|check|traces|wait-trace|trace|test-draft|tests|authoring-rules|test|replay|replay-status|report|logout|n8n|version> [options]';
+  return 'Usage: mibo.mjs <doctor|login|confirm|check|traces|wait-trace|trace|test-draft|tests|authoring-rules|test|replay|replay-status <replayId>|report|logout|n8n|version> [options]';
 }
 
 export function parseArgs(argv, spec) {
@@ -618,12 +618,14 @@ function intOption(value, fallback, min, max, name) {
   return Number(value);
 }
 
-// login runs in the foreground and ends within two minutes. It never writes .env. It parks the
-// credentials in .mibo/pending.json and exits, so the user's answer comes from a separate `confirm` run.
+// login without --resume prints the approval link and returns at once, so the agent can show it
+// while the user approves. login --resume polls in the foreground for up to --wait seconds. It never
+// writes .env. It parks the credentials in .mibo/pending.json and exits, so the user's answer comes
+// from a separate `confirm` run.
 async function cmdLogin(ctx, dir, opts) {
   const origin = resolveOrigin(ctx.env);
-  const client = opts.client ?? 'other';
-  if (!CLIENTS.includes(client)) throw new MiboError('USAGE', `--client must be one of ${CLIENTS.join(', ')}.`);
+  if (opts.client !== undefined && !CLIENTS.includes(opts.client)) throw new MiboError('USAGE', `--client must be one of ${CLIENTS.join(', ')}.`);
+  if (opts.wait !== undefined && !opts.resume) throw new MiboError('USAGE', '--wait applies only to login --resume.');
   const deadline = ctx.now() + intOption(opts.wait, 100, 1, 115, 'wait') * 1000;
 
   // Everything that can refuse is checked before the user approves anything.
@@ -656,12 +658,18 @@ async function cmdLogin(ctx, dir, opts) {
     }
     secretsFor(ctx, device.deviceCode);
   } else {
-    // A device file left by another login is never overwritten or deleted.
+    // A live request from this origin is shown again instead of started twice. A device file left by another login is never overwritten or deleted.
     const other = readDevice(dir);
     if (other && Date.parse(other.expiresAt) > ctx.now()) {
-      throw new MiboError('DEVICE_EXISTS', 'Another login is waiting for approval. Run login --resume to continue it, or delete .mibo/device.json to start over.');
-    }
-    if (other) removeOwnDevice(dir, other.deviceCode);
+      if (other.origin !== origin) {
+        throw new MiboError('DEVICE_EXISTS', `A login started at ${other.origin} is waiting for approval. Delete .mibo/device.json to start over.`);
+      }
+      device = other;
+      secretsFor(ctx, device.deviceCode);
+    } else if (other) removeOwnDevice(dir, other.deviceCode);
+  }
+  if (!device) {
+    const startClient = opts.client ?? 'other';
     let requestKey = true;
     if (existing && !opts['new-key'] && keyUsableAt(dir, existing, origin)) {
       const state = await verifyKey(ctx, origin, existing);
@@ -675,11 +683,11 @@ async function cmdLogin(ctx, dir, opts) {
         }
       }
     }
-    const started = await request(ctx, { origin, method: 'POST', route: '/public/setup/authorizations', body: { client, requestKey }, credentialed: false });
+    const started = await request(ctx, { origin, method: 'POST', route: '/public/setup/authorizations', body: { client: startClient, requestKey }, credentialed: false });
     const d = started.data;
     if (!DEVICE_RE.test(d.deviceCode ?? '') || !USER_CODE.test(d.userCode ?? '')) throw new MiboError('BAD_RESPONSE', 'The approval response has an unexpected shape.');
     secretsFor(ctx, d.deviceCode);
-    device = { origin, deviceCode: d.deviceCode, userCode: d.userCode, expiresAt: d.expiresAt, intervalSeconds: d.intervalSeconds, requestKey, client };
+    device = { origin, deviceCode: d.deviceCode, userCode: d.userCode, expiresAt: d.expiresAt, intervalSeconds: d.intervalSeconds, requestKey, client: startClient };
     validateDevice(device);
     try {
       writeMiboFile(dir, 'device.json', JSON.stringify(device), { exclusive: true });
@@ -689,15 +697,21 @@ async function cmdLogin(ctx, dir, opts) {
     }
   }
 
+  const client = device.client;
+
   // The link is built from the fixed origin and the validated code. A URL in the response is ignored.
-  const app = appOrigin(ctx.env, origin);
-  ctx.emit(ctx.stdout, {
-    event: 'approval',
-    userCode: device.userCode,
-    verificationUrl: app ? `${app}/connect#code=${device.userCode}` : null,
-    expiresAt: device.expiresAt,
-    instruction: 'Open the link, compare the code, choose a workspace and approve. Do not share the link or the code.',
-  });
+  // A resumed login continues a request whose link the agent already showed.
+  if (!opts.resume) {
+    const app = appOrigin(ctx.env, origin);
+    ctx.emit(ctx.stdout, {
+      event: 'approval',
+      userCode: device.userCode,
+      verificationUrl: app ? `${app}/connect#code=${device.userCode}` : null,
+      expiresAt: device.expiresAt,
+      instruction: 'Open the link, compare the code, choose a workspace and approve. Do not share the link or the code.',
+    });
+    return { ok: true, command: 'login', status: 'waiting', hint: 'Show the link and code to the user. After they approve, run login --resume.' };
+  }
 
   let interval = device.intervalSeconds;
   let granted = null;
@@ -1343,6 +1357,41 @@ function putBody(wf) {
   return { name: wf.name, nodes: wf.nodes, connections: wf.connections, settings, ...(wf.staticData ? { staticData: wf.staticData } : {}) };
 }
 
+// n8n 2.4x saves a change to an active workflow as a draft when the key lacks workflow:activate, and answers 200.
+// The live version is then still the old one. The published copy sits in activeVersion, so the two are compared.
+function publishedContent(w) {
+  const keep = ['name', 'type', 'typeVersion', 'parameters', 'credentials', 'disabled', 'onError'];
+  const nodes = (w.nodes ?? []).map((n) => Object.fromEntries(keep.filter((k) => n[k] !== undefined).map((k) => [k, n[k]])));
+  return canonical({ nodes: nodes.map(canonical).sort(), connections: w.connections ?? {} });
+}
+
+function isUnpublished(wf) {
+  if (wf?.active !== true || !isObject(wf.activeVersion) || !Array.isArray(wf.activeVersion.nodes)) return false;
+  return publishedContent(wf) !== publishedContent(wf.activeVersion);
+}
+
+function assertPublished(wf, message = 'n8n saved a draft but did not publish it, so the live workflow is unchanged. The n8n API key needs the workflow:activate scope. Add it, then run apply again.') {
+  if (isUnpublished(wf)) throw new MiboError('N8N_NOT_PUBLISHED', message);
+}
+
+const OTHER_EDITS = 'The workflow has unpublished edits that Mibo did not make. Publish or discard them in the n8n editor, then run plan again.';
+
+// The draft is the helper's own only when the newest backup shows that it saved exactly this draft over the still-published original.
+// Anything else may hold the user's editor edits, and publishing it would publish them.
+function draftIsOurs(dir, id, wf) {
+  const name = listN8nBackups(dir, id)[0];
+  if (!name) return false;
+  let rec;
+  try {
+    rec = readMiboJson(dir, `n8n-backups/${name}`);
+  } catch {
+    return false;
+  }
+  if (rec?.version !== 1 || rec.workflowId !== id || !isObject(rec.workflow) || typeof rec.appliedContent !== 'string') return false;
+  if (rec.appliedVersionId && rec.appliedVersionId !== wf.versionId) return false;
+  return rec.appliedContent === publishedContent(wf) && publishedContent(rec.workflow) === publishedContent(wf.activeVersion);
+}
+
 function workflowView(wf) {
   return { id: wf.id, active: wf.active === true, untrustedContent: { name: wf.name } };
 }
@@ -1390,7 +1439,7 @@ function planView(plan, wf, n8n, urls) {
     warnings: plan.warnings,
     ...(plan.warnings.length ? { warningNotes: Object.fromEntries(plan.warnings.map((w) => [w, WARNING_NOTES[w]]).filter(([, v]) => v)) } : {}),
     ...(plan.credential === 'create'
-      ? { credential: { action: 'create', type: MIBO_CRED_TYPE, sendsTo: n8n.host, fields: ['apiKey', 'miboUrl', 'n8nApiKey', 'n8nBaseUrl'], miboUrl: urls.miboUrl, n8nBaseUrl: urls.nodeN8nUrl, n8nKeyStored: urls.nodeKeyName } }
+      ? { credential: { action: 'create', type: MIBO_CRED_TYPE, sendsTo: n8n.host, fields: ['apiKey', 'miboUrl', 'n8nApiKey', 'n8nBaseUrl', 'allowedHttpRequestDomains'], miboUrl: urls.miboUrl, n8nBaseUrl: urls.nodeN8nUrl, n8nKeyStored: urls.nodeKeyName } }
       : {}),
   };
 }
@@ -1413,8 +1462,21 @@ async function cmdN8n(ctx, dir, opts, rest) {
   if (!wf || typeof wf !== 'object' || !Array.isArray(wf.nodes)) throw new MiboError('BAD_RESPONSE', 'n8n returned an unexpected workflow.');
   const plan = planN8nChange(wf, { after: opts.after, ...urls });
 
-  if (action === 'plan') return { ...planView(plan, wf, n8n, urls), action };
+  // A draft that already holds the change but was never published: the same plan id approves saving it again, which makes n8n publish it.
+  const unpublished = isUnpublished(wf);
+  if (unpublished && (plan.status === 'changes' || (plan.status === 'no-change' && !draftIsOurs(dir, id, wf)))) {
+    if (action !== 'verify') throw new MiboError('N8N_DRAFT_HAS_OTHER_EDITS', OTHER_EDITS);
+  }
+  const publishOnly = plan.status === 'no-change' && unpublished;
+  if (action === 'plan') {
+    return {
+      ...planView(plan, wf, n8n, urls),
+      action,
+      ...(publishOnly ? { status: 'needs-publish', hint: 'The workflow already holds the Mibo node as an unpublished draft. Tell the user, then run apply with this plan id to publish it. The API key needs the workflow:activate scope.' } : {}),
+    };
+  }
   if (action === 'verify') {
+    assertPublished(wf, 'The published version differs from the draft. Publish it in the n8n editor, or give the API key the workflow:activate scope and run apply again.');
     const keyState = key ? await miboKeyState(ctx, dir, key) : 'missing';
     return {
       ok: plan.status === 'no-change' && keyState !== 'invalid' && keyState !== 'expired',
@@ -1430,6 +1492,14 @@ async function cmdN8n(ctx, dir, opts, rest) {
   }
 
   // apply
+  if (publishOnly) {
+    if (opts.plan !== plan.planId) throw new MiboError('PLAN_MISMATCH', 'The workflow changed since the plan the user saw, or --plan is missing. Run plan again, show it and ask again.');
+    // No new backup: the newest one must stay the state from before the helper's edit.
+    await n8nRequest(ctx, n8n, 'PUT', wfRoute, putBody(wf));
+    const published = await n8nRequest(ctx, n8n, 'GET', wfRoute);
+    assertPublished(published);
+    return { ok: true, command: 'n8n', action, workflow: workflowView(published), status: 'published', next: 'Run the workflow once for real, then confirm the trace with wait-trace.' };
+  }
   if (plan.status !== 'changes') return { ...planView(plan, wf, n8n, urls), action };
   if (opts.plan !== plan.planId) {
     throw new MiboError('PLAN_MISMATCH', 'The workflow changed since the plan the user saw, or --plan is missing. Run plan again, show the diff and ask again.');
@@ -1448,7 +1518,8 @@ async function cmdN8n(ctx, dir, opts, rest) {
       const created = await n8nRequest(ctx, n8n, 'POST', '/api/v1/credentials', {
         name: 'Mibo Testing API',
         type: MIBO_CRED_TYPE,
-        data: { apiKey: key, miboUrl: urls.miboUrl, n8nApiKey: n8n.nodeKey ?? n8n.key, n8nBaseUrl: urls.nodeN8nUrl },
+        // n8n 2.20 rejects a credential body without allowedHttpRequestDomains. 'none' keeps an HTTP Request node from sending the Mibo key to any host.
+        data: { apiKey: key, miboUrl: urls.miboUrl, n8nApiKey: n8n.nodeKey ?? n8n.key, n8nBaseUrl: urls.nodeN8nUrl, allowedHttpRequestDomains: 'none' },
       });
       if (typeof created?.id !== 'string' || !ID_RE.test(created.id)) throw new MiboError('BAD_RESPONSE', 'n8n returned an unexpected credential.');
       credentialId = created.id;
@@ -1468,7 +1539,7 @@ async function cmdN8n(ctx, dir, opts, rest) {
       if (!landed) throw e;
       put = now;
     }
-    writeN8nBackup(dir, stamp, { version: 1, workflowId: id, host: n8n.host, createdCredentialId: credentialId, appliedVersionId: put?.versionId ?? null, workflow: wf });
+    writeN8nBackup(dir, stamp, { version: 1, workflowId: id, host: n8n.host, createdCredentialId: credentialId, appliedVersionId: put?.versionId ?? null, appliedContent: Array.isArray(put?.nodes) ? publishedContent(put) : null, workflow: wf });
   } catch (e) {
     // The credential is removed only when the workflow does not reference it. When the read-back fails, it stays and can be removed by rollback.
     if (credentialId) {
@@ -1484,6 +1555,7 @@ async function cmdN8n(ctx, dir, opts, rest) {
     warnings.push('backup-prune-failed');
   }
   const after = await n8nRequest(ctx, n8n, 'GET', wfRoute);
+  assertPublished(after);
   const check = planN8nChange(after, { after: opts.after, ...urls });
   return {
     ok: check.status === 'no-change',
@@ -1512,6 +1584,8 @@ async function cmdN8nRollback(ctx, dir, n8n, opts, id, wfRoute) {
     throw new MiboError('CHANGED_SINCE_APPLY', 'The workflow changed after the helper applied its edit, so a rollback would discard those changes. Ask the user, then run again with --force.');
   }
   await n8nRequest(ctx, n8n, 'PUT', wfRoute, putBody(rec.workflow));
+  // The credential stays while the live workflow may still use it.
+  assertPublished(await n8nRequest(ctx, n8n, 'GET', wfRoute));
   let credential = 'kept';
   if (opts['delete-credential'] && rec.createdCredentialId && ID_RE.test(rec.createdCredentialId)) {
     await n8nRequest(ctx, n8n, 'DELETE', `/api/v1/credentials/${rec.createdCredentialId}`);
@@ -1813,7 +1887,7 @@ async function cmdTest(ctx, dir, opts, rest) {
     // The approval covers the exact tests and cost numbers the user saw. Any change to the file or to Mibo's numbers voids it.
     const digest = approvalDigest(tests, checked);
     if (opts.approve !== undefined && opts.approve !== digest) {
-      throw new MiboError('APPROVAL_MISMATCH', 'The tests or their cost changed since the digest the user approved. Nothing was saved. Validate again, show the user the numbers and ask again.', { details: { approvalDigest: digest } });
+      throw new MiboError('APPROVAL_MISMATCH', 'The tests or their cost changed since the digest the user approved. Nothing was saved. Validate again, show the user the numbers and ask again.');
     }
     if (opts.approve === undefined) {
       return { ok: false, command: 'test save', saved: false, reason: 'approval-required', approvalDigest: digest, ...validateView(checked), next: 'Show the user each test and its cost numbers. Only after the user agrees, run again with --approve <approvalDigest>.' };
@@ -1868,7 +1942,7 @@ async function cmdTest(ctx, dir, opts, rest) {
         if (cost && cost.class !== 'free') {
           const digest = digestOf({ id, version, patch, cost });
           if (opts.approve !== undefined && opts.approve !== digest) {
-            throw new MiboError('APPROVAL_MISMATCH', 'The edit or its cost changed since the digest the user approved. Nothing was sent. Run again without --approve, show the user the numbers and ask again.', { details: { approvalDigest: digest } });
+            throw new MiboError('APPROVAL_MISMATCH', 'The edit or its cost changed since the digest the user approved. Nothing was sent. Run again without --approve, show the user the numbers and ask again.');
           }
           if (opts.approve === undefined) {
             return { ok: true, command: `test ${sub}`, sent: false, reason: 'approval-required', cost, approvalDigest: digest, next: `Show the user the cost numbers. Only after the user agrees, run again with --confirm-cost ${cost.class} --approve <approvalDigest>.` };
@@ -1966,7 +2040,7 @@ async function cmdReplay(ctx, dir, opts, rest) {
 async function cmdReplayStatus(ctx, dir, opts, rest) {
   await sweepPending(ctx, dir);
   const { origin, token } = requireToken(ctx, dir);
-  const id = idArg(rest[0], 'The replay ID');
+  const id = idArg(rest[0], 'The replay ID (usage: replay-status <replayId>, the replayId that replay returned)');
   const content = contentQuery(opts);
   const first = (await tokenRequest(ctx, origin, token, 'GET', withQuery(`/public/setup/replays/${id}`, content))).data ?? {};
   const view = await readReplay(ctx, origin, token, id, first, { content, waitMs: waitOption(opts.wait ?? '0') });
