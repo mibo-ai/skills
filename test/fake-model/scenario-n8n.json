@@ -1,7 +1,7 @@
 {
   "toolCall": {
     "name": "get_order_status",
-    "arguments": { "query": "A-1001" }
+    "arguments": { "input": "A-1001" }
   },
   "finalAnswer": "Order A-1001 has shipped.",
   "usage": { "promptTokens": 21, "completionTokens": 9 }
