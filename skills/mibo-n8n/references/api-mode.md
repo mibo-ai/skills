@@ -9,12 +9,12 @@ The helper reads the workflow, computes the change, saves a backup, applies it a
 - `N8N_BASE_URL` is set in the shell, or the user answered with the address and you pass it as `--n8n-url`. It is an origin only, such as `https://<name>.app.n8n.cloud` or `http://127.0.0.1:5678`. It is never read from a project file.
 - A non-loopback host must use https.
 - Optional: `N8N_NODE_API_KEY`, a separate read-only key with only `workflow:read`. The credential stores it in place of the write key, so the key that lives in n8n cannot change workflows. Recommend it wherever n8n supports scoped keys. The plan's `credential.n8nKeyStored` says which variable is stored.
-- The key needs these scopes. Scopes exist on n8n Enterprise. Without scopes a key has full access.
+- When the user creates the n8n API key (Settings, n8n API, Create an API Key) for the helper, tell them to select exactly these scopes: `workflow:read`, `workflow:update`, `workflow:activate`, `credential:create` and `credential:delete`. On n8n 2.46 a change to an active workflow without `workflow:activate` is saved only as a draft and the live workflow stays unchanged. Scopes exist on n8n Enterprise. Without scopes a key has full access.
 
 | Command | Scope |
 | --- | --- |
 | `plan`, `verify` | `workflow:read` |
-| `apply`, `rollback` | `workflow:read`, `workflow:update`, `credential:create` |
+| `apply`, `rollback` | `workflow:read`, `workflow:update`, `workflow:activate`, `credential:create` |
 | `rollback --delete-credential`, and the cleanup after a failed `apply` | `credential:delete` |
 
 ## Confirm the host once
@@ -69,5 +69,7 @@ The connection goes from the anchor's first main output to the node's main input
 ## Failure states
 
 - `N8N_FORBIDDEN`: a scope is missing. Nothing was changed.
+- `N8N_DRAFT_HAS_OTHER_EDITS`: the active workflow has unpublished editor edits that the helper did not save, so `plan` and `apply` stop before any change. Publishing would publish those edits. Ask the user to publish or discard them in the n8n editor, then run `plan` again. The recovery below offers `needs-publish` only when the newest backup proves the draft is the one the helper saved.
+- `N8N_NOT_PUBLISHED`: n8n saved the change as a draft of an active workflow and did not publish it, because the key lacks `workflow:activate`. The live workflow is unchanged, the backup stays, and so does the credential, which the draft uses. Add the scope to the key, then run `plan`. It returns `needs-publish`. Tell the user, then run `apply` with that `planId`. It saves the draft again, and n8n publishes it. Or the user publishes the workflow in the n8n editor. A failed `rollback` is fixed the same way: add the scope and run `rollback` again.
 - A failed workflow update: the helper deletes the credential it just created and keeps the backup. The workflow is untouched.
 - `applied-unverified`: the read-back differs from the plan. Show `remaining`, and offer rollback.

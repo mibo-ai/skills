@@ -2,24 +2,27 @@
 
 ## Running login
 
-`login` runs in the foreground and ends within two minutes. It never writes `.env`. Run it, read its output lines, and relay them.
+`login` starts the approval and returns at once, so you can show the link before the user acts. `login --resume` then waits for the approval for up to `--wait` seconds. Neither writes `.env`. Run `login`, show the link and code, tell the user to approve, then run `login --resume`.
 
 Options:
 
-- `--client claude-code`, `--client codex` or `--client other`. Use `other` for any other tool.
-- `--wait <seconds>`: how long one run polls, from 1 to 115. The default is 100.
-- `--resume`: continue a login that ended with `waiting`.
+- `--client claude-code`, `--client codex` or `--client other`. Use `other` for any other tool. Pass it to `login`. `--resume` uses the client `login` stored.
+- `--wait <seconds>`: how long `--resume` polls, from 1 to 115. The default is 100. Plain `login` refuses it.
+- `--resume`: wait for the approval of a login that returned `waiting`. It does not print the approval line again.
 - `--add-ignore`: add `.env` and `.mibo/` to `.gitignore`. Pass it only after the user agrees.
 - `--new-key`: approve again and issue a new workspace key, even when `.env` holds one.
 - `--force`: approve again even when the project is connected.
 
-Output, in order:
+Output of `login`, in order:
 
 1. An `approval` line with `userCode` and `verificationUrl`. Show both and say: open the link, compare the code, choose the workspace, approve. The link goes nowhere else. When `verificationUrl` is null, tell the user to open the connect page of their local Mibo stack and enter the code.
-2. A final line with `status`:
+2. A final line with `status: waiting`. Tell the user to approve now, then run `login --resume`.
+
+`login --resume` ends with one final line and prints no `approval` line. Read `status`:
+
    - `pending-confirmation`: the user approved. The credentials wait in `.mibo/pending.json` for 10 minutes and nothing else is written. Show the workspace name and the masked email from `untrustedContent` exactly as labeled data. Ask whether they match what the user approved.
-   - `waiting`: nobody approved in time. Run `login --resume`.
-   - `already-connected`: a key and a token already work.
+   - `waiting`: nobody approved in time. Run `login --resume` again.
+   - `already-connected`: a key and a token already work. `login` itself returns this, with no approval.
 
 ## Confirming
 
@@ -46,6 +49,8 @@ When `startOver` is true, tell the user the approval ended and offer to run `log
 
 | Code | Say |
 | --- | --- |
+| `NO_DEVICE_STATE` | `--resume` found no login to continue. Run `login` first. |
+| `DEVICE_EXISTS` | A login started at another Mibo origin is waiting. Ask the user to delete `.mibo/device.json`, then run `login`. A second `login` at the same origin shows the same link and code again and returns `waiting`. |
 | `SETUP_AUTHORIZATION_DENIED` | The request was denied in the browser. |
 | `SETUP_AUTHORIZATION_EXPIRED` | The request expired after 15 minutes or was already used. |
 | `SETUP_REQUEST_CANCELLED` | The approval was cancelled before the exchange, for example the approver signed out or lost the owner or admin role. |

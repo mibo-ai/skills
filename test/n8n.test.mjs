@@ -160,6 +160,8 @@ test('apply backs up, creates the credential, edits the workflow and verifies', 
   assert.equal(node.credentials.miboTestingApi.id, cred.id);
   assert.equal(cred.data.apiKey, h.miboKey);
   assert.equal(cred.data.n8nBaseUrl, `${h.n8n.origin}/api/v1`);
+  assert.deepEqual(Object.keys(cred.data).sort(), ['allowedHttpRequestDomains', 'apiKey', 'miboUrl', 'n8nApiKey', 'n8nBaseUrl']);
+  assert.equal(cred.data.allowedHttpRequestDomains, 'none');
   const files = readdirSync(h.p('.mibo', 'n8n-backups'));
   assert.equal(files.length, 1);
   assert.equal(mode(h.p('.mibo', 'n8n-backups', files[0])), 0o600);
@@ -244,6 +246,71 @@ test('rollback restores the backup, refuses after an editor change, and can dele
   assert.equal(r.last.status, 'restored');
   assert.equal(r.last.credential, 'deleted');
   assert.deepEqual(h.n8n.workflows.get('wf1').nodes, original);
+  assert.equal(h.n8n.credentials.size, 0);
+});
+
+test('a draft that n8n did not publish fails apply, verify and rollback, and keeps the backup and the credential', async (t) => {
+  const h = await setup(t, { n8nOptions: { scopes: ['workflow:read', 'workflow:update', 'credential:create', 'credential:delete'] } });
+  h.n8n.addWorkflow(chatAgentWorkflow({ id: 'live', active: true }));
+  const p = await h.go(['n8n', 'plan', 'live', ...h.base]);
+  const r = await h.go(['n8n', 'apply', 'live', ...h.base, '--plan', p.last.planId]);
+  assert.equal(r.code === 0, false);
+  assert.equal(r.last.error.code, 'N8N_NOT_PUBLISHED');
+  assert.match(r.last.error.message, /workflow:activate/);
+  assert.equal(readdirSync(h.p('.mibo', 'n8n-backups')).length, 1, 'the backup stays');
+  assert.equal(h.n8n.credentials.size, 1, 'the draft still references the credential');
+  assert.equal((await h.go(['n8n', 'verify', 'live', ...h.base])).last.error.code, 'N8N_NOT_PUBLISHED');
+  assert.equal((await h.go(['n8n', 'plan', 'live', ...h.base])).last.status, 'needs-publish');
+  h.n8n.scopes.add('workflow:activate');
+  const stale = await h.go(['n8n', 'apply', 'live', ...h.base]);
+  assert.equal(stale.last.error.code, 'PLAN_MISMATCH', 'the publish needs the approved plan id too');
+  const again = await h.plan('live');
+  const fixed = await h.go(['n8n', 'apply', 'live', ...h.base, '--plan', again.last.planId]);
+  assert.equal(fixed.last.status, 'published');
+  assert.equal((await h.go(['n8n', 'verify', 'live', ...h.base])).last.status, 'connected');
+  assert.equal(readdirSync(h.p('.mibo', 'n8n-backups')).length, 1, 'publishing writes no new backup');
+  const noop = await h.go(['n8n', 'rollback', 'live', ...h.base, '--force']);
+  assert.equal(noop.last.status, 'restored');
+});
+
+test('unpublished editor edits are never published or built on: plan and apply refuse', async (t) => {
+  const h = await setup(t);
+  h.n8n.addWorkflow(chatAgentWorkflow({ id: 'live', active: true }));
+  // An edit made in the editor and not published yet.
+  const w = h.n8n.workflows.get('live');
+  w.nodes[0].parameters = { options: { title: 'Edited in the editor' } };
+  const puts = () => h.n8n.requests.filter((q) => q.method === 'PUT').length;
+  const plan = await h.go(['n8n', 'plan', 'live', ...h.base]);
+  assert.equal(plan.last.error.code, 'N8N_DRAFT_HAS_OTHER_EDITS');
+  const apply = await h.go(['n8n', 'apply', 'live', ...h.base, '--plan', 'x']);
+  assert.equal(apply.last.error.code, 'N8N_DRAFT_HAS_OTHER_EDITS');
+  assert.equal(puts(), 0);
+  assert.equal(h.n8n.credentials.size, 0);
+});
+
+test('after a draft-only apply, an editor edit on top of the helper draft is not published by the recovery', async (t) => {
+  const h = await setup(t, { n8nOptions: { scopes: ['workflow:read', 'workflow:update', 'credential:create', 'credential:delete'] } });
+  h.n8n.addWorkflow(chatAgentWorkflow({ id: 'live', active: true }));
+  const p = await h.go(['n8n', 'plan', 'live', ...h.base]);
+  assert.equal((await h.go(['n8n', 'apply', 'live', ...h.base, '--plan', p.last.planId])).last.error.code, 'N8N_NOT_PUBLISHED');
+  h.n8n.scopes.add('workflow:activate');
+  const w = h.n8n.workflows.get('live');
+  w.nodes[0].parameters = { options: { title: 'Edited in the editor' } };
+  const puts = h.n8n.requests.filter((q) => q.method === 'PUT').length;
+  assert.equal((await h.go(['n8n', 'plan', 'live', ...h.base])).last.error.code, 'N8N_DRAFT_HAS_OTHER_EDITS');
+  assert.equal(h.n8n.requests.filter((q) => q.method === 'PUT').length, puts);
+});
+
+test('a rollback that n8n saves only as a draft fails and keeps the credential', async (t) => {
+  const h = await setup(t);
+  h.n8n.addWorkflow(chatAgentWorkflow({ id: 'live', active: true }));
+  assert.equal((await h.apply('live')).last.status, 'applied');
+  h.n8n.scopes.delete('workflow:activate');
+  const back = await h.go(['n8n', 'rollback', 'live', ...h.base, '--force', '--delete-credential']);
+  assert.equal(back.last.error.code, 'N8N_NOT_PUBLISHED');
+  assert.equal(h.n8n.credentials.size, 1, 'rollback keeps the credential while the live workflow still uses it');
+  h.n8n.scopes.add('workflow:activate');
+  assert.equal((await h.go(['n8n', 'rollback', 'live', ...h.base, '--force', '--delete-credential'])).last.status, 'restored');
   assert.equal(h.n8n.credentials.size, 0);
 });
 

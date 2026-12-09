@@ -17,7 +17,7 @@ Run the helper as `node <this folder>/scripts/mibo.mjs <command>` from the proje
 4. **Check the node version.** It must be 2.2.5 or later, because older versions do not validate the key in the credential test. Done when the user has confirmed the version in Settings, Community Nodes.
 5. **Connect.**
    - Guided: follow [guided](references/guided.md), one step at a time, and wait for the user's answer after each.
-   - API mode: follow [api mode](references/api-mode.md): `plan`, show the diff, then `apply` on approval.
+   - API mode: follow [api mode](references/api-mode.md): tell the user which scopes to give the n8n API key, then `plan`, show the diff, and `apply` on approval.
    - Done when the node is the last node of the workflow, has the Mibo credential and Return Intermediate Steps is on for every AI Agent that has tools.
 6. **Run it for real.** Note the time, then ask the user to run the workflow once from the chat or the webhook. Run `wait-trace --workflow <workflow ID> --since <time of run>`. The workflow ID is the last part of the workflow's editor URL. Mibo names the agent after the workflow and keys it by that ID, so do not pass `--service`. Read `status`:
    - `received` with `contentCaptured` true: the trace arrived. Done.

@@ -7,14 +7,14 @@ import { randomBytes } from 'node:crypto';
 // The fake keeps its own copy of what n8n accepts, so a helper drifting from n8n fails a test.
 const NODE_KEYS = new Set(['id', 'name', 'type', 'typeVersion', 'position', 'parameters', 'credentials', 'onError', 'disabled', 'notes', 'notesInFlow', 'webhookId', 'retryOnFail', 'maxTries', 'waitBetweenTries', 'alwaysOutputData', 'executeOnce', 'continueOnFail']);
 const TOP_KEYS = new Set(['name', 'nodes', 'connections', 'settings', 'staticData']);
-const CREDENTIAL_DATA_KEYS = new Set(['apiKey', 'miboUrl', 'n8nApiKey', 'n8nBaseUrl']);
+const CREDENTIAL_DATA_KEYS = new Set(['apiKey', 'miboUrl', 'n8nApiKey', 'n8nBaseUrl', 'allowedHttpRequestDomains']);
 const KNOWN_SETTINGS = new Set(['timeSavedMode', 'redactionPolicy', 'customTelemetryTags', 'executionOrder', 'saveDataErrorExecution', 'saveDataSuccessExecution', 'saveManualExecutions', 'saveExecutionProgress', 'executionTimeout', 'errorWorkflow', 'timezone', 'callerPolicy', 'callerIds', 'timeSavedPerExecution', 'availableInMCP']);
 
 export async function startFakeN8n(options = {}) {
   const apiKey = options.apiKey ?? `n8n_api_${randomBytes(16).toString('hex')}`;
   const fake = {
     apiKey,
-    scopes: new Set(options.scopes ?? ['workflow:read', 'workflow:update', 'credential:create', 'credential:delete']),
+    scopes: new Set(options.scopes ?? ['workflow:read', 'workflow:update', 'workflow:activate', 'credential:create', 'credential:delete']),
     requests: [],
     workflows: new Map(),
     credentials: new Map(),
@@ -25,6 +25,7 @@ export async function startFakeN8n(options = {}) {
   const version = () => randomBytes(8).toString('hex');
   fake.addWorkflow = (wf) => {
     const stored = { active: false, settings: { executionOrder: 'v1' }, versionId: version(), ...structuredClone(wf) };
+    if (stored.active) stored.activeVersion = structuredClone({ nodes: stored.nodes, connections: stored.connections });
     fake.workflows.set(stored.id, stored);
     return stored;
   };
@@ -75,6 +76,8 @@ export async function startFakeN8n(options = {}) {
         if (extra.length || !body?.name || !Array.isArray(body.nodes) || !body.connections) return json(res, 400, { message: `request/body must NOT have additional properties: ${extra.join(',')}` });
         Object.assign(w, { name: body.name, nodes: body.nodes, connections: body.connections, versionId: version() });
         w.settings = { ...w.settings, ...body.settings };
+        // Like n8n 2.4x, a key without workflow:activate saves only a draft of an active workflow and still answers 200.
+        if (w.active && fake.scopes.has('workflow:activate')) w.activeVersion = structuredClone({ nodes: w.nodes, connections: w.connections });
         if (dropAfter) return res.destroy();
         return json(res, 200, w);
       }
@@ -83,6 +86,8 @@ export async function startFakeN8n(options = {}) {
         if (!body?.name || !body.type || typeof body.data !== 'object') return json(res, 400, { message: 'bad credential' });
         const bad = [...Object.keys(body).filter((k) => !['name', 'type', 'data'].includes(k)), ...Object.keys(body.data).filter((k) => !CREDENTIAL_DATA_KEYS.has(k))];
         if (bad.length) return json(res, 400, { message: `request/body must NOT have additional properties: ${bad.join(',')}` });
+        // n8n 2.20 requires allowedHttpRequestDomains in credential data. Newer versions accept it.
+        if (!['all', 'domains', 'none'].includes(body.data.allowedHttpRequestDomains)) return json(res, 400, { message: 'request.body.data requires property "allowedHttpRequestDomains"' });
         const id = randomBytes(8).toString('hex');
         fake.credentials.set(id, { id, name: body.name, type: body.type, data: body.data });
         return json(res, 200, { id, name: body.name, type: body.type });

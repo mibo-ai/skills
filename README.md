@@ -5,7 +5,7 @@ Agent Skills that help a coding agent connect an AI agent to [Mibo](https://mibo
 ## Install
 
 ```sh
-npx skills@latest add mibo-ai/skills@v1.0.0
+npx skills@latest add mibo-ai/skills@v1.0.1
 ```
 
 Pin a release tag, as the command shows. Do not install from a moving branch.
