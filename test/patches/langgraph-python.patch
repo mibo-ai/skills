@@ -1,24 +1,29 @@
 diff --git a/main.py b/main.py
-index ad67c76..66d677e 100644
+index ad67c76..7636e9f 100644
 --- a/main.py
 +++ b/main.py
-@@ -3,6 +3,25 @@ import os
+@@ -3,6 +3,30 @@ import os
  from langchain_core.tools import tool
  from langchain_openai import ChatOpenAI
  from langgraph.prebuilt import create_react_agent
 +from openinference.instrumentation.langchain import LangChainInstrumentor
 +from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
++from urllib.parse import urlsplit
 +from opentelemetry.sdk.resources import Resource
 +from opentelemetry.sdk.trace import TracerProvider
 +from opentelemetry.sdk.trace.export import BatchSpanProcessor
 +
 +provider = TracerProvider(resource=Resource.create({"service.name": "langgraph-agent"}))
++mibo_endpoint = os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces")
++mibo_url = urlsplit(mibo_endpoint)
++if not (mibo_url.scheme == "https" or (mibo_url.scheme == "http" and mibo_url.hostname in ("127.0.0.1", "::1", "localhost") and mibo_url.port)):
++    mibo_endpoint = "https://api.mibo-ai.com/public/traces"
 +mibo_key = os.environ.get("MIBO_API_KEY")
 +if mibo_key:
 +    provider.add_span_processor(
 +        BatchSpanProcessor(
 +            OTLPSpanExporter(
-+                endpoint=os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces"),
++                endpoint=mibo_endpoint,
 +                headers={"x-api-key": mibo_key},
 +                timeout=10,
 +            )
@@ -28,7 +33,7 @@ index ad67c76..66d677e 100644
  
  
  @tool
-@@ -17,5 +36,9 @@ model = ChatOpenAI(
+@@ -17,5 +41,9 @@ model = ChatOpenAI(
      api_key=os.environ["OPENAI_API_KEY"],
  )
  agent = create_react_agent(model, [get_order_status])

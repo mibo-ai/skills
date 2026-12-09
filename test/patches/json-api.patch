@@ -1,19 +1,30 @@
 diff --git a/main.mjs b/main.mjs
-index 56d6760..985a5de 100644
+index 56d6760..e4b6349 100644
 --- a/main.mjs
 +++ b/main.mjs
-@@ -1,6 +1,25 @@
+@@ -1,6 +1,36 @@
  // Plain fetch tool loop against the OpenAI-compatible endpoint, no SDK.
 +import { randomUUID } from 'node:crypto';
 +
  const base = process.env.OPENAI_BASE_URL;
  
 +// Mibo trace export. Failures are logged and never reach the agent.
++const miboTracesUrl = (() => {
++  const fallback = 'https://api.mibo-ai.com/public/traces';
++  try {
++    const u = new URL(process.env.MIBO_TRACES_URL ?? fallback);
++    const loopback = u.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(u.hostname) && u.port !== '';
++    return u.protocol === 'https:' || loopback ? u.href : fallback;
++  } catch {
++    return fallback;
++  }
++})();
++
 +const nowNs = () => String(BigInt(Date.now()) * 1_000_000n);
 +async function sendTrace(spans) {
 +  if (!process.env.MIBO_API_KEY) return;
 +  try {
-+    const res = await fetch(process.env.MIBO_TRACES_URL ?? 'https://api.mibo-ai.com/public/traces', {
++    const res = await fetch(miboTracesUrl, {
 +      method: 'POST',
 +      headers: { 'content-type': 'application/json', 'x-api-key': process.env.MIBO_API_KEY, 'x-request-id': randomUUID() },
 +      body: JSON.stringify({ serviceName: 'json-api-agent', spans }),
@@ -28,7 +39,7 @@ index 56d6760..985a5de 100644
  const tools = [{
    type: 'function',
    function: {
-@@ -22,15 +41,36 @@ async function complete(messages) {
+@@ -22,15 +52,36 @@ async function complete(messages) {
    return (await res.json()).choices[0].message;
  }
  

@@ -23,18 +23,29 @@ if os.environ.get("MIBO_API_KEY"):
     Traceloop.init(
         app_name="<confirmed-service-name>",
         exporter=OTLPSpanExporter(
-            endpoint=os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces"),
+            endpoint=mibo_endpoint,
             headers={"x-api-key": os.environ["MIBO_API_KEY"]},
         ),
     )
 ```
 
 ```ts
+const miboEndpoint = (() => {
+  const fallback = "https://api.mibo-ai.com/public/traces";
+  try {
+    const u = new URL(process.env.MIBO_OTLP_TRACES_ENDPOINT ?? fallback);
+    const loopback = u.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(u.hostname) && u.port !== '';
+    return u.protocol === 'https:' || loopback ? u.href : fallback;
+  } catch {
+    return fallback;
+  }
+})();
+
 if (process.env.MIBO_API_KEY) {
   traceloop.initialize({
     appName: "<confirmed-service-name>",
     exporter: new OTLPTraceExporter({
-      url: process.env.MIBO_OTLP_TRACES_ENDPOINT ?? "https://api.mibo-ai.com/public/traces",
+      url: miboEndpoint,
       headers: { "x-api-key": process.env.MIBO_API_KEY },
     }),
     instrumentModules: { openAI: OpenAI },

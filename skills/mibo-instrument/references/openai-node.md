@@ -23,13 +23,24 @@ import { BatchSpanProcessor } from '@opentelemetry/sdk-trace';
 
 const instrumentation = new OpenAIInstrumentation();
 instrumentation.manuallyInstrument(OpenAI);
+const miboEndpoint = (() => {
+  const fallback = 'https://api.mibo-ai.com/public/traces';
+  try {
+    const u = new URL(process.env.MIBO_OTLP_TRACES_ENDPOINT ?? fallback);
+    const loopback = u.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(u.hostname) && u.port !== '';
+    return u.protocol === 'https:' || loopback ? u.href : fallback;
+  } catch {
+    return fallback;
+  }
+})();
+
 const sdk = new NodeSDK({
   serviceName: '<confirmed-service-name>',
   // Without a key there is no Mibo exporter, and the SDK must not fall back to its default one.
   spanProcessors: process.env.MIBO_API_KEY
     ? [new BatchSpanProcessor({
         exporter: new OTLPTraceExporter({
-          url: process.env.MIBO_OTLP_TRACES_ENDPOINT ?? 'https://api.mibo-ai.com/public/traces',
+          url: miboEndpoint,
           headers: { 'x-api-key': process.env.MIBO_API_KEY },
           timeoutMillis: 10_000,
         }),

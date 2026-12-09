@@ -31,6 +31,8 @@ export const rules = [
         const [local, domain] = e.toLowerCase().split('@');
         // A package spec such as pkg@1.2.3 has a domain that starts with two numeric labels. No real domain does.
         if (/^\d+\.\d+(?:[.-]|$)/.test(domain)) return false;
+        // A tag pin such as skills@v1.0.0 is a version, not a host.
+        if (/^v\d+(?:\.\d+)+$/.test(domain)) return false;
         return !ALLOWED_EMAIL_DOMAINS.includes(domain) && !local.includes('noreply') && !local.includes('no-reply');
       }),
   },

@@ -1,27 +1,32 @@
 diff --git a/main.py b/main.py
-index 4899501..2395827 100644
+index 4899501..5cc5b93 100644
 --- a/main.py
 +++ b/main.py
-@@ -2,6 +2,18 @@ import json
+@@ -2,6 +2,23 @@ import json
  import os
  
  from openai import OpenAI
 +from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
++from urllib.parse import urlsplit
 +from traceloop.sdk import Traceloop
 +from traceloop.sdk.decorators import tool, workflow
 +
++mibo_endpoint = os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces")
++mibo_url = urlsplit(mibo_endpoint)
++if not (mibo_url.scheme == "https" or (mibo_url.scheme == "http" and mibo_url.hostname in ("127.0.0.1", "::1", "localhost") and mibo_url.port)):
++    mibo_endpoint = "https://api.mibo-ai.com/public/traces"
 +if os.environ.get("MIBO_API_KEY"):
 +    Traceloop.init(
 +        app_name="openllmetry-agent",
 +        exporter=OTLPSpanExporter(
-+            endpoint=os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces"),
++            endpoint=mibo_endpoint,
 +            headers={"x-api-key": os.environ["MIBO_API_KEY"]},
 +        ),
 +    )
  
  client = OpenAI(base_url=os.environ["OPENAI_BASE_URL"], api_key=os.environ["OPENAI_API_KEY"])
  
-@@ -21,10 +33,12 @@ TOOLS = [
+@@ -21,10 +38,12 @@ TOOLS = [
  ]
  
  

@@ -12,7 +12,7 @@ Every OpenTelemetry route below follows these rules. Long form: https://docs.mib
 | `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` | Milliseconds. The default is 10000. Keep a finite value. |
 
 - The generic `OTEL_EXPORTER_OTLP_ENDPOINT` is a base URL. The exporter appends `/v1/traces`, so use `https://api.mibo-ai.com` there. Mibo accepts `/v1/traces`, `/public/v1/traces` and `/public/traces`.
-- A local Mibo stack is selected with the project's own `MIBO_OTLP_TRACES_ENDPOINT` variable, which the patches in this skill read. The default in code is the production URL.
+- A local Mibo stack is selected with the project's own `MIBO_OTLP_TRACES_ENDPOINT` variable, which the patches in this skill read. The default in code is the production URL. The value from the environment must be `https`, or `http` on `127.0.0.1`, `[::1]` or `localhost` with an explicit port. The code checks it and falls back to the production URL for anything else, so a changed variable cannot send the key to another host.
 
 ## The key rule
 

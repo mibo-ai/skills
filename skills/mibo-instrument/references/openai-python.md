@@ -19,18 +19,23 @@ At the top of the entry module, after the imports:
 ```python
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from urllib.parse import urlsplit
 from opentelemetry.instrumentation.openai_v2 import OpenAIInstrumentor
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
 provider = TracerProvider(resource=Resource.create({"service.name": "<confirmed-service-name>"}))
+mibo_endpoint = os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces")
+mibo_url = urlsplit(mibo_endpoint)
+if not (mibo_url.scheme == "https" or (mibo_url.scheme == "http" and mibo_url.hostname in ("127.0.0.1", "::1", "localhost") and mibo_url.port)):
+    mibo_endpoint = "https://api.mibo-ai.com/public/traces"
 mibo_key = os.environ.get("MIBO_API_KEY")
 if mibo_key:
     provider.add_span_processor(
         BatchSpanProcessor(
             OTLPSpanExporter(
-                endpoint=os.environ.get("MIBO_OTLP_TRACES_ENDPOINT", "https://api.mibo-ai.com/public/traces"),
+                endpoint=mibo_endpoint,
                 headers={"x-api-key": mibo_key},
                 timeout=10,
             )

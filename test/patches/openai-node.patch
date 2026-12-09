@@ -1,8 +1,8 @@
 diff --git a/main.mjs b/main.mjs
-index 4ee2b43..0aa6cbb 100644
+index 4ee2b43..a15bc7c 100644
 --- a/main.mjs
 +++ b/main.mjs
-@@ -1,4 +1,27 @@
+@@ -1,4 +1,38 @@
  import OpenAI from 'openai';
 +import { trace } from '@opentelemetry/api';
 +import { OpenAIInstrumentation } from '@arizeai/openinference-instrumentation-openai';
@@ -12,13 +12,24 @@ index 4ee2b43..0aa6cbb 100644
 +
 +const instrumentation = new OpenAIInstrumentation();
 +instrumentation.manuallyInstrument(OpenAI);
++const miboEndpoint = (() => {
++  const fallback = 'https://api.mibo-ai.com/public/traces';
++  try {
++    const u = new URL(process.env.MIBO_OTLP_TRACES_ENDPOINT ?? fallback);
++    const loopback = u.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(u.hostname) && u.port !== '';
++    return u.protocol === 'https:' || loopback ? u.href : fallback;
++  } catch {
++    return fallback;
++  }
++})();
++
 +const sdk = new NodeSDK({
 +  serviceName: 'openai-node-agent',
 +  // Without a key there is no Mibo exporter, and the SDK must not fall back to its default one.
 +  spanProcessors: process.env.MIBO_API_KEY
 +    ? [new BatchSpanProcessor({
 +        exporter: new OTLPTraceExporter({
-+          url: process.env.MIBO_OTLP_TRACES_ENDPOINT ?? 'https://api.mibo-ai.com/public/traces',
++          url: miboEndpoint,
 +          headers: { 'x-api-key': process.env.MIBO_API_KEY },
 +          timeoutMillis: 10_000,
 +        }),
@@ -30,7 +41,7 @@ index 4ee2b43..0aa6cbb 100644
  
  const client = new OpenAI({ baseURL: process.env.OPENAI_BASE_URL, apiKey: process.env.OPENAI_API_KEY });
  
-@@ -13,16 +36,26 @@ const tools = [{
+@@ -13,16 +47,26 @@ const tools = [{
  
  const getOrderStatus = ({ order_id }) => JSON.stringify({ order_id, status: 'shipped' });
  
