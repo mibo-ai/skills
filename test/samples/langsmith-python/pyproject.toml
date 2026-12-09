@@ -1,0 +1,5 @@
+[project]
+name = "sample-langsmith-python"
+version = "0.0.0"
+requires-python = ">=3.10"
+dependencies = ["langgraph==0.6.11", "langchain-openai==0.3.35"]

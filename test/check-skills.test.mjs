@@ -42,3 +42,19 @@ test('links inside code spans and external links are not checked', (t) => {
   const files = { ...good, 'SKILL.md': `${good['SKILL.md']}Run \`[x](nowhere.md)\` or see [site](https://example.com) and [top](#demo).\n` };
   assert.deepEqual(checkSkill(skill(t, files), HELPER), []);
 });
+
+test('every patch and reference that reads an endpoint from the environment accepts only https or loopback', async () => {
+  const { readdirSync, readFileSync } = await import('node:fs');
+  const dirs = [new URL('./patches/', import.meta.url), new URL('../skills/mibo-instrument/references/', import.meta.url)];
+  let seen = 0;
+  for (const dir of dirs) {
+    for (const name of readdirSync(dir)) {
+      const text = readFileSync(new URL(name, dir), 'utf8');
+      if (!/MIBO_OTLP_TRACES_ENDPOINT|MIBO_TRACES_URL/.test(text) || !/os\.environ\.get\("MIBO_OTLP|process\.env\.MIBO_(OTLP_TRACES_ENDPOINT|TRACES_URL)/.test(text)) continue;
+      seen += 1;
+      assert.match(text, /127\.0\.0\.1/, `${name} reads an endpoint from the environment without a loopback check`);
+      assert.doesNotMatch(text, /endpoint=os\.environ\.get\("MIBO_OTLP_TRACES_ENDPOINT"/, `${name} passes the raw variable to the exporter`);
+    }
+  }
+  assert.ok(seen >= 8);
+});

@@ -1,0 +1,92 @@
+diff --git a/main.mjs b/main.mjs
+index 4ee2b43..a15bc7c 100644
+--- a/main.mjs
++++ b/main.mjs
+@@ -1,4 +1,38 @@
+ import OpenAI from 'openai';
++import { trace } from '@opentelemetry/api';
++import { OpenAIInstrumentation } from '@arizeai/openinference-instrumentation-openai';
++import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
++import { NodeSDK } from '@opentelemetry/sdk-node';
++import { BatchSpanProcessor } from '@opentelemetry/sdk-trace';
++
++const instrumentation = new OpenAIInstrumentation();
++instrumentation.manuallyInstrument(OpenAI);
++const miboEndpoint = (() => {
++  const fallback = 'https://api.mibo-ai.com/public/traces';
++  try {
++    const u = new URL(process.env.MIBO_OTLP_TRACES_ENDPOINT ?? fallback);
++    const loopback = u.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(u.hostname) && u.port !== '';
++    return u.protocol === 'https:' || loopback ? u.href : fallback;
++  } catch {
++    return fallback;
++  }
++})();
++
++const sdk = new NodeSDK({
++  serviceName: 'openai-node-agent',
++  // Without a key there is no Mibo exporter, and the SDK must not fall back to its default one.
++  spanProcessors: process.env.MIBO_API_KEY
++    ? [new BatchSpanProcessor({
++        exporter: new OTLPTraceExporter({
++          url: miboEndpoint,
++          headers: { 'x-api-key': process.env.MIBO_API_KEY },
++          timeoutMillis: 10_000,
++        }),
++      })]
++    : [],
++  instrumentations: [instrumentation],
++});
++sdk.start();
+ 
+ const client = new OpenAI({ baseURL: process.env.OPENAI_BASE_URL, apiKey: process.env.OPENAI_API_KEY });
+ 
+@@ -13,16 +47,26 @@ const tools = [{
+ 
+ const getOrderStatus = ({ order_id }) => JSON.stringify({ order_id, status: 'shipped' });
+ 
+-const messages = [{ role: 'user', content: 'Where is order A-1001?' }];
+-for (;;) {
+-  const response = await client.chat.completions.create({ model: 'fake-model', messages, tools });
+-  const message = response.choices[0].message;
+-  if (!message.tool_calls?.length) {
+-    console.log(message.content);
+-    break;
+-  }
+-  messages.push(message);
+-  for (const call of message.tool_calls) {
+-    messages.push({ role: 'tool', tool_call_id: call.id, content: getOrderStatus(JSON.parse(call.function.arguments)) });
+-  }
++try {
++  await trace.getTracer('agent').startActiveSpan('agent_request', async (span) => {
++    try {
++      const messages = [{ role: 'user', content: 'Where is order A-1001?' }];
++      for (;;) {
++        const response = await client.chat.completions.create({ model: 'fake-model', messages, tools });
++        const message = response.choices[0].message;
++        if (!message.tool_calls?.length) {
++          console.log(message.content);
++          break;
++        }
++        messages.push(message);
++        for (const call of message.tool_calls) {
++          messages.push({ role: 'tool', tool_call_id: call.id, content: getOrderStatus(JSON.parse(call.function.arguments)) });
++        }
++      }
++    } finally {
++      span.end();
++    }
++  });
++} finally {
++  await sdk.shutdown();
+ }
+diff --git a/package.json b/package.json
+index 7551285..45069da 100644
+--- a/package.json
++++ b/package.json
+@@ -1,2 +1,4 @@
+ { "name": "sample-openai-node", "private": true, "type": "module", "version": "0.0.0",
+-  "dependencies": { "openai": "5.23.2" } }
++  "dependencies": { "openai": "5.23.2", "@arizeai/openinference-instrumentation-openai": "4.7.2",
++    "@opentelemetry/api": "1.10.0", "@opentelemetry/sdk-node": "0.301.2", "@opentelemetry/exporter-trace-otlp-proto": "0.301.2",
++    "@opentelemetry/sdk-trace": "3.1.1" } }

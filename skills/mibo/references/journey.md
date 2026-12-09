@@ -21,4 +21,4 @@ Read the rows top to bottom. The first row that matches wins.
 
 ## Skills that are not installed yet
 
-`mibo-instrument`, `mibo-n8n`, `mibo-tests` and `mibo-results` ship in later releases. When the next skill is not installed, name it, say it is not available in this install, and stop there.
+`mibo-n8n`, `mibo-tests` and `mibo-results` ship in later releases. When the next skill is not installed, name it, say it is not available in this install, and stop there.

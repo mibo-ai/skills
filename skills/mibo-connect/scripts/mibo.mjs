@@ -1,5 +1,6 @@
 // mibo.mjs: the helper the Mibo agent skills run on your machine. One file, no dependencies, Node 18+.
-// It signs this project in to Mibo through a browser approval, checks the connection and reports status.
+// It signs this project in to Mibo through a browser approval, checks the connection, reports status and
+// reads trace summaries to confirm that a trace arrived.
 // Credentials: it sends them only to https://api.mibo-ai.com, or to a local Mibo stack you select
 // with MIBO_API_URL in your own shell (loopback only). It never follows a redirect with a credential.
 // It writes only MIBO_API_KEY to .env, only after Git confirms .env is ignored, and keeps the setup
@@ -439,7 +440,7 @@ const bearer = (token) => ({ authorization: `Bearer ${token}` });
 // ---------- context ----------
 
 function usage() {
-  return 'Usage: mibo.mjs <doctor|login|confirm|check|logout|version> [options]';
+  return 'Usage: mibo.mjs <doctor|login|confirm|check|traces|wait-trace|logout|version> [options]';
 }
 
 export function parseArgs(argv, spec) {
@@ -904,6 +905,176 @@ async function cmdLogout(ctx, dir) {
   };
 }
 
+// Reads the agents of the token's workspace. The route has no name filter, so it follows every cursor.
+// The cap is a guard against a runaway loop, far above any plan's agent count.
+const MAX_AGENT_PAGES = 100;
+const CLOCK_SKEW_MS = 60 * 1000;
+
+async function listAgents(ctx, origin, token) {
+  const agents = [];
+  let cursor = null;
+  for (let page = 0; page < MAX_AGENT_PAGES; page++) {
+    const route = `/public/setup/agents?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+    const r = await request(ctx, { origin, method: 'GET', route, headers: bearer(token), credentialed: true });
+    if (Array.isArray(r.data?.agents)) agents.push(...r.data.agents);
+    cursor = r.data?.nextCursor ?? null;
+    if (!cursor) return { agents, complete: true };
+  }
+  return { agents, complete: false };
+}
+
+function serviceOption(value) {
+  if (value === undefined) return undefined;
+  const name = String(value).trim();
+  if (!name || name.length > 255 || HAS_CONTROL.test(name)) {
+    throw new MiboError('USAGE', '--service must be 1 to 255 characters without control characters.');
+  }
+  return name;
+}
+
+const agentView = (a) => ({ id: a.id, state: a.state, archived: a.archived, lastTraceAt: a.lastTraceAt, withoutContent: a.withoutContent ?? null, untrustedContent: a.untrustedContent });
+const matchService = (agents, service) => agents.find((a) => a.untrustedContent?.serviceName === service) ?? null;
+
+// One read of trace summaries, newest first, following cursors up to `maxPages`. `agent` narrows it to one agent.
+async function readTraces(ctx, origin, token, { agent, since, maxPages = 2 }) {
+  const traces = [];
+  let cursor = null;
+  let total = 0;
+  let hidden = 0;
+  for (let page = 0; page < maxPages; page++) {
+    const q = ['limit=50'];
+    if (agent) q.push(`platformId=${encodeURIComponent(agent.id)}`);
+    if (since) q.push(`startDate=${encodeURIComponent(since)}`);
+    if (cursor) q.push(`cursor=${encodeURIComponent(cursor)}`);
+    const r = await request(ctx, { origin, method: 'GET', route: `/public/setup/traces?${q.join('&')}`, headers: bearer(token), credentialed: true });
+    const d = r.data ?? {};
+    if (Array.isArray(d.traces)) traces.push(...d.traces);
+    total = Number(d.total) || 0;
+    hidden = Number(d.hiddenWithoutContent) || 0;
+    cursor = d.nextCursor ?? null;
+    if (!cursor) break;
+  }
+  return { traces, total, hiddenWithoutContent: hidden, more: Boolean(cursor) };
+}
+
+const traceView = (t) => ({
+  id: t.id,
+  platformId: t.platformId,
+  receivedAt: t.receivedAt,
+  verdict: t.verdict,
+  evaluationSkipReason: t.evaluationSkipReason ?? null,
+  guidance: t.guidance ?? null,
+  hasToolCalls: t.hasToolCalls,
+  untrustedContent: t.untrustedContent,
+});
+
+function requireToken(ctx, dir) {
+  const { origin, tokenFile } = loadCredentials(ctx, dir);
+  if (!tokenFile) throw new MiboError('NO_TOKEN', 'No setup token in .mibo/. Run the mibo-connect skill first.');
+  return { origin, token: tokenFile.token };
+}
+
+async function cmdTraces(ctx, dir, opts) {
+  await sweepPending(ctx, dir);
+  const { origin, token } = requireToken(ctx, dir);
+  const service = serviceOption(opts.service);
+  let agent = null;
+  if (service !== undefined) {
+    const list = await listAgents(ctx, origin, token);
+    agent = matchService(list.agents, service);
+    if (!agent) {
+      return {
+        ok: true,
+        command: 'traces',
+        agent: null,
+        agentsListComplete: list.complete,
+        hint: list.complete ? 'No agent has this service name yet. Check the spelling, or run the agent once.' : 'The agent list was cut short before a match. Try again.',
+      };
+    }
+  }
+  const r = await readTraces(ctx, origin, token, { agent });
+  return {
+    ok: true,
+    command: 'traces',
+    agent: agent ? agentView(agent) : undefined,
+    total: r.total,
+    hiddenWithoutContent: r.hiddenWithoutContent,
+    more: r.more,
+    traces: r.traces.map(traceView),
+  };
+}
+
+// Polls until a trace with message content shows up for the service. Mibo hides traces without content, so they show
+// only as a hidden count, and the wait ends early when that count grows. Reads stay well under the token's 120 requests
+// a minute: the agent is resolved once, each poll is one request, and the interval backs off.
+const POLL_STEPS_MS = [2000, 3000, 5000, 8000, 10000];
+
+async function cmdWaitTrace(ctx, dir, opts) {
+  await sweepPending(ctx, dir);
+  const { origin, token } = requireToken(ctx, dir);
+  const service = serviceOption(opts.service);
+  if (service === undefined) throw new MiboError('USAGE', 'wait-trace needs --service <name>.');
+  const timeoutS = intOption(opts.timeout, 60, 1, 600, 'timeout');
+  let since;
+  if (opts.since !== undefined) {
+    const ms = Date.parse(opts.since);
+    if (!Number.isFinite(ms)) throw new MiboError('USAGE', '--since must be an ISO 8601 time.');
+    // Mibo stamps receivedAt with its own clock, so leave room for a skewed local clock.
+    since = new Date(ms - CLOCK_SKEW_MS).toISOString();
+  }
+  const deadline = ctx.now() + timeoutS * 1000;
+  let agent = null;
+  let lastHidden = 0;
+  let step = 0;
+  const pause = async (ms) => {
+    const left = deadline - ctx.now();
+    if (left <= 0) return false;
+    await ctx.sleep(Math.min(ms, left));
+    return true;
+  };
+  for (;;) {
+    let wait = POLL_STEPS_MS[Math.min(step++, POLL_STEPS_MS.length - 1)];
+    try {
+      if (!agent) {
+        const list = await listAgents(ctx, origin, token);
+        agent = matchService(list.agents, service);
+      }
+      if (agent) {
+        const r = await readTraces(ctx, origin, token, { agent, since, maxPages: 1 });
+        if (r.traces.length > 0) {
+          return { ok: true, command: 'wait-trace', status: 'received', contentCaptured: true, since, agent: agentView(agent), total: r.total, traces: r.traces.slice(0, 5).map(traceView) };
+        }
+        // The hidden count has no time filter, so it only says when to look at the agent's withoutContent marker.
+        // That marker carries the time of the last hidden trace, which --since can be compared with.
+        if (r.hiddenWithoutContent > 0 && r.hiddenWithoutContent !== lastHidden) {
+          lastHidden = r.hiddenWithoutContent;
+          const fresh = (await listAgents(ctx, origin, token)).agents.find((a) => a.id === agent.id) ?? agent;
+          const wc = fresh.withoutContent;
+          if (!since || (wc && Date.parse(wc.lastAt) >= Date.parse(since))) {
+            return {
+              ok: true,
+              command: 'wait-trace',
+              status: 'received-without-content',
+              contentCaptured: false,
+              since,
+              agent: agentView(fresh),
+              hiddenWithoutContent: r.hiddenWithoutContent,
+              dialect: wc?.dialect ?? null,
+              hint: 'Traces arrived without message content, so Mibo hides them. Turn content capture on for this framework, then run the agent again.',
+            };
+          }
+        }
+      }
+    } catch (e) {
+      if (!(e instanceof MiboError) || !e.extra?.transient) throw e;
+      if (e.extra.retryAfter) wait = Math.max(wait, Math.min(e.extra.retryAfter, 120) * 1000);
+    }
+    if (!(await pause(wait)) || ctx.now() >= deadline) {
+      return { ok: true, command: 'wait-trace', status: 'timeout', contentCaptured: null, agentSeen: Boolean(agent), waitedSeconds: timeoutS, hint: 'No trace arrived in time. Follow the no-trace reference.' };
+    }
+  }
+}
+
 // ---------- entry ----------
 
 const SPECS = {
@@ -912,6 +1083,8 @@ const SPECS = {
   confirm: { dir: 'value' },
   check: { dir: 'value', service: 'value' },
   logout: { dir: 'value' },
+  traces: { dir: 'value', service: 'value' },
+  'wait-trace': { dir: 'value', service: 'value', timeout: 'value', since: 'value' },
   version: {},
 };
 
@@ -940,6 +1113,8 @@ export async function run(argv, overrides = {}) {
     else if (command === 'login') result = await cmdLogin(ctx, dir, opts);
     else if (command === 'confirm') result = await cmdConfirm(ctx, dir, rest);
     else if (command === 'check') result = await cmdCheck(ctx, dir, opts);
+    else if (command === 'traces') result = await cmdTraces(ctx, dir, opts);
+    else if (command === 'wait-trace') result = await cmdWaitTrace(ctx, dir, opts);
     else result = await cmdLogout(ctx, dir);
     ctx.emit(ctx.stdout, result);
     return 0;
