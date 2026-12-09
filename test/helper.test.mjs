@@ -1218,3 +1218,19 @@ test('wait-trace leaves a clock-skew margin before --since', async (t) => {
   assert.equal(hit.last.status, 'received');
   assert.equal(hit.last.since, '2026-12-08T09:59:00.000Z');
 });
+
+test('the fake refuses a cursor that is tampered with or reused with other filters', async (t) => {
+  const h = await connected(t);
+  for (let i = 0; i < 30; i++) h.fake.addTrace('busy-bot', { receivedAt: new Date(Date.UTC(2026, 11, 8, 0, 0, i)).toISOString() });
+  const token = h.fake.tokens.keys().next().value;
+  const get = (route) => fetch(`${h.fake.origin}${route}`, { headers: { authorization: `Bearer ${token}` } }).then(async (r) => ({ status: r.status, body: await r.json() }));
+  const first = await get('/public/setup/traces?limit=10');
+  const cursor = encodeURIComponent(first.body.data.nextCursor);
+  assert.equal((await get(`/public/setup/traces?limit=10&cursor=${cursor}`)).status, 200);
+  for (const route of [`/public/setup/traces?limit=5&cursor=${cursor}`, `/public/setup/agents?cursor=${cursor}`, `/public/setup/traces?limit=10&cursor=${encodeURIComponent(Buffer.from('c3').toString('base64'))}`]) {
+    const bad = await get(route);
+    assert.equal(bad.status, 400);
+    assert.equal(bad.body.error.code, 'VALIDATION_ERROR');
+    assert.deepEqual(bad.body.error.details, { issues: [], errorsTruncated: false });
+  }
+});
