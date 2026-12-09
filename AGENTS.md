@@ -12,7 +12,8 @@ This repository is public. Nothing private may enter it: no private repository n
 - `shared/mibo.mjs`: the one helper source. `npm run build` copies it to `skills/<name>/scripts/mibo.mjs`. Never edit a copy.
 - `skills/<name>/`: one folder per skill with `SKILL.md` and `references/`.
 - `scripts/check-skills.mjs`, `scripts/build-skills.mjs`: skill checks and the helper copy step.
-- `test/fake-mibo/`: in-process fake of the setup API routes the helper uses. The L0 target.
+- `test/fake-mibo/`: in-process fake of the setup API routes the helper uses. The L0 target. `authoring.mjs` adds the trace detail, test, replay and report routes and enforces their request shapes.
+- `test/authoring.test.mjs`: L0 tests for the test, results, replay and report commands, and the scripted flow from trace to report.
 - `test/helper.test.mjs`, `test/check-skills.test.mjs`: L0 helper tests and L1 check tests.
 - `test/fake-n8n/`: in-process fake of the n8n public API routes the n8n commands use. `test/n8n.test.mjs` holds their L0 tests.
 - `test/n8n/`: two n8n workflows and a README for running the skill on a local n8n. Not part of `npm test`.
