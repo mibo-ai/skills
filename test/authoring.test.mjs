@@ -447,7 +447,7 @@ test('a server-side secret refusal and the daily cap surface as codes', async (t
   const shown = await h.go(['report', f]);
   const r = await h.go(['report', f, '--approve', shown.last.textSha256]);
   assert.equal(r.last.error.code, 'SETUP_REPORT_LIMIT_REACHED');
-  assert.equal(r.last.error.retryAfter, 3600);
+  assert.equal(r.last.error.retryAfter, h.fake.secondsToUtcMidnight());
 });
 
 test('L3 flow: trace to draft to validate to save to replay with cost confirmation to report', async (t) => {
@@ -515,4 +515,25 @@ test('traces accepts an agent ID and content none', async (t) => {
   assert.doesNotMatch(r.out, /visible words/);
   assert.ok(h.fake.requests.some((q) => q.path.includes(`platformId=${agent.id}`) && q.path.includes('content=none')));
   assert.equal((await h.go(['traces', '--agent', agent.id, '--service', 'bot'])).last.error.code, 'USAGE');
+});
+
+test('a save lists every paid test that needs confirmation and stores none', async (t) => {
+  const h = await setup(t);
+  const agent = h.fake.addTrace('bot', {});
+  const second = orderTest(agent.id, { name: 'Answer is brief', content: { passive_class: 'invariant', scenario: 'Answers briefly', assertions: { procedural: [], semantic: [{ type: 'quality_check', criteria: 'The reply is brief' }] } } });
+  const refused = await h.go(['test', 'save', h.file('two.json', [judged(agent.id), second])]);
+  assert.equal(refused.last.error.code, 'TEST_COST_CONFIRMATION_REQUIRED');
+  assert.deepEqual(refused.last.error.details.tests.map((x) => x.index), [0, 1]);
+  assert.equal(h.fake.tests.length, 0);
+});
+
+test('a replay past the token daily AI budget is refused with the numbers and spends nothing', async (t) => {
+  const h = await setup(t);
+  const agent = h.fake.addTrace('bot', {});
+  const conditional = h.fake.addTest(agent.id, { name: 'cond', content: { passive_class: 'conditional', scenario: 'asks about an order', assertions: { procedural: [{ target: 'response_contains', text: 'x' }], semantic: [] } } });
+  h.fake.replayAiToday = 50;
+  const r = await h.go(['replay', conditional.id, '--agent', agent.id, '--confirm-evaluations', '1']);
+  assert.equal(r.last.error.code, 'SETUP_AI_BUDGET_EXHAUSTED');
+  assert.deepEqual(r.last.error.details, { usedToday: 50, perDay: 50, estimatedAiEvaluations: 1 });
+  assert.equal(h.fake.replays.size, 0);
 });

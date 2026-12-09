@@ -262,7 +262,7 @@ export async function startFakeMibo(options = {}) {
             ownerEmailVerified: true,
             usage: { periodEndsAt: '2027-01-01T00:00:00.000Z', agents: { used: fake.agents.length, limit: 3 }, traces: { used: 0, limit: 500 }, aiEvaluations: { used: 0, limit: 100, remaining: 100 } },
             token: { id: t.id, client: t.client, expiresAt: t.expiresAt },
-            limits: { connectionChecks: { usedToday: fake.checksToday ?? 0, perDay: 20 }, testsCreated: { usedToday: 0, perDay: 200 }, reports: { usedToday: 0, perDay: 5 }, replayAiEvaluations: { usedToday: 0, perDay: 50 } },
+            limits: { connectionChecks: { usedToday: fake.checksToday ?? 0, perDay: 20 }, testsCreated: { usedToday: fake.testsCreatedToday ?? 0, perDay: 200 }, reports: { usedToday: fake.reportsToday ?? 0, perDay: 5 }, replayAiEvaluations: { usedToday: fake.replayAiToday ?? 0, perDay: 50 } },
           }),
         };
       }
