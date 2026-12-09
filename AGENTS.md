@@ -14,6 +14,8 @@ This repository is public. Nothing private may enter it: no private repository n
 - `scripts/check-skills.mjs`, `scripts/build-skills.mjs`: skill checks and the helper copy step.
 - `test/fake-mibo/`: in-process fake of the setup API routes the helper uses. The L0 target.
 - `test/helper.test.mjs`, `test/check-skills.test.mjs`: L0 helper tests and L1 check tests.
+- `test/fake-n8n/`: in-process fake of the n8n public API routes the n8n commands use. `test/n8n.test.mjs` holds their L0 tests.
+- `test/n8n/`: two n8n workflows and a README for running the skill on a local n8n. Not part of `npm test`.
 - `test/fake-model/`: dependency-free OpenAI-compatible fake model server driven by a JSON scenario.
 - `test/samples/`: small uninstrumented agents, one per SDK or route. Each has its own README and lockfile.
 - `test/run-samples.mjs`: starts the fake model and runs every sample.

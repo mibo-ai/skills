@@ -4,7 +4,9 @@
 // Credentials: it sends them only to https://api.mibo-ai.com, or to a local Mibo stack you select
 // with MIBO_API_URL in your own shell (loopback only). It never follows a redirect with a credential.
 // It writes only MIBO_API_KEY to .env, only after Git confirms .env is ignored, and keeps the setup
-// token in .mibo/setup-token.json (mode 0600). It prints JSON and never prints a secret.
+// token in .mibo/setup-token.json (mode 0600). The n8n commands read N8N_API_KEY from the environment, send it only
+// to the one n8n host the user confirmed, never follow a redirect, and hand the workspace key to that host only to create
+// the Mibo credential. They back up a workflow to .mibo/n8n-backups/ (mode 0600) before editing it. It prints JSON and never prints a secret.
 // Text written by users or traces is printed only inside labeled "untrustedContent" fields.
 // Run `node mibo.mjs version` to see this file's SHA-256 and compare it with the published value.
 
@@ -440,7 +442,7 @@ const bearer = (token) => ({ authorization: `Bearer ${token}` });
 // ---------- context ----------
 
 function usage() {
-  return 'Usage: mibo.mjs <doctor|login|confirm|check|traces|wait-trace|logout|version> [options]';
+  return 'Usage: mibo.mjs <doctor|login|confirm|check|traces|wait-trace|logout|n8n|version> [options]';
 }
 
 export function parseArgs(argv, spec) {
@@ -932,8 +934,27 @@ function serviceOption(value) {
   return name;
 }
 
-const agentView = (a) => ({ id: a.id, state: a.state, archived: a.archived, lastTraceAt: a.lastTraceAt, withoutContent: a.withoutContent ?? null, untrustedContent: a.untrustedContent });
+const agentView = (a) => ({ id: a.id, type: a.type ?? null, state: a.state, archived: a.archived, lastTraceAt: a.lastTraceAt, withoutContent: a.withoutContent ?? null, untrustedContent: a.untrustedContent });
 const matchService = (agents, service) => agents.find((a) => a.untrustedContent?.serviceName === service) ?? null;
+
+// An n8n agent has no service name. Ingest keys it by the workflow ID.
+function workflowOption(value) {
+  if (value === undefined) return undefined;
+  const id = String(value).trim();
+  if (!ID_RE.test(id)) throw new MiboError('USAGE', '--workflow must be an n8n workflow ID: 1 to 64 letters, digits or hyphens.');
+  return id;
+}
+
+// One selector per call: a service name for code agents, a workflow ID for n8n.
+function agentSelector(opts) {
+  if (opts.service !== undefined && opts.workflow !== undefined) throw new MiboError('USAGE', 'Use either --service or --workflow, not both.');
+  const service = serviceOption(opts.service);
+  const workflow = workflowOption(opts.workflow);
+  const match = workflow !== undefined
+    ? (agents) => agents.find((a) => a.type === 'n8n' && a.untrustedContent?.workflowId === workflow) ?? null
+    : service !== undefined ? (agents) => matchService(agents, service) : null;
+  return { match, given: workflow !== undefined || service !== undefined, label: workflow !== undefined ? 'workflow ID' : 'service name' };
+}
 
 // One read of trace summaries, newest first, following cursors up to `maxPages`. `agent` narrows it to one agent.
 async function readTraces(ctx, origin, token, { agent, since, maxPages = 2 }) {
@@ -977,18 +998,18 @@ function requireToken(ctx, dir) {
 async function cmdTraces(ctx, dir, opts) {
   await sweepPending(ctx, dir);
   const { origin, token } = requireToken(ctx, dir);
-  const service = serviceOption(opts.service);
+  const sel = agentSelector(opts);
   let agent = null;
-  if (service !== undefined) {
+  if (sel.given) {
     const list = await listAgents(ctx, origin, token);
-    agent = matchService(list.agents, service);
+    agent = sel.match(list.agents);
     if (!agent) {
       return {
         ok: true,
         command: 'traces',
         agent: null,
         agentsListComplete: list.complete,
-        hint: list.complete ? 'No agent has this service name yet. Check the spelling, or run the agent once.' : 'The agent list was cut short before a match. Try again.',
+        hint: list.complete ? `No agent has this ${sel.label} yet. Check it, or run the agent once.` : 'The agent list was cut short before a match. Try again.',
       };
     }
   }
@@ -1012,8 +1033,8 @@ const POLL_STEPS_MS = [2000, 3000, 5000, 8000, 10000];
 async function cmdWaitTrace(ctx, dir, opts) {
   await sweepPending(ctx, dir);
   const { origin, token } = requireToken(ctx, dir);
-  const service = serviceOption(opts.service);
-  if (service === undefined) throw new MiboError('USAGE', 'wait-trace needs --service <name>.');
+  const sel = agentSelector(opts);
+  if (!sel.given) throw new MiboError('USAGE', 'wait-trace needs --service <name> or --workflow <id>.');
   const timeoutS = intOption(opts.timeout, 60, 1, 600, 'timeout');
   let since;
   if (opts.since !== undefined) {
@@ -1037,7 +1058,7 @@ async function cmdWaitTrace(ctx, dir, opts) {
     try {
       if (!agent) {
         const list = await listAgents(ctx, origin, token);
-        agent = matchService(list.agents, service);
+        agent = sel.match(list.agents);
       }
       if (agent) {
         const r = await readTraces(ctx, origin, token, { agent, since, maxPages: 1 });
@@ -1075,6 +1096,423 @@ async function cmdWaitTrace(ctx, dir, opts) {
   }
 }
 
+// ---------- n8n ----------
+
+const MIBO_NODE_TYPE = '@mibo-ai/n8n-nodes-mibo-testing.miboTesting';
+const MIBO_NODE_TYPES = [MIBO_NODE_TYPE, 'CUSTOM.miboTesting'];
+const MIBO_CRED_TYPE = 'miboTestingApi';
+const AGENT_TYPE = '@n8n/n8n-nodes-langchain.agent';
+const N8N_TIMEOUT_MS = 20000;
+const N8N_ROUTE = /^\/api\/v1\/(?:workflows|credentials)(?:\/[A-Za-z0-9-]{1,64})?$/;
+// The n8n public API rejects workflow settings it does not know, so only these are sent back.
+const N8N_SETTINGS = ['executionOrder', 'saveDataErrorExecution', 'saveDataSuccessExecution', 'saveManualExecutions', 'saveExecutionProgress', 'executionTimeout', 'errorWorkflow', 'timezone', 'callerPolicy', 'callerIds', 'timeSavedPerExecution', 'timeSavedMode', 'redactionPolicy', 'customTelemetryTags', 'availableInMCP'];
+const WARNING_NOTES = {
+  'workflow-active': 'The workflow is active, so apply makes the change live at once.',
+  'response-gains-miboTrace': 'This Webhook answers with the last node. The response will gain a _miboTrace field next to the reply.',
+  'calls-sub-workflows': 'The workflow calls sub-workflows. The helper does not edit them.',
+  'no-message-trigger': 'The workflow has no chat or webhook trigger, so runs may carry no user message.',
+};
+const CRED_PLACEHOLDER = '<created on apply>';
+
+const isMiboNode = (n) => MIBO_NODE_TYPES.includes(n?.type);
+
+function outgoing(conns, name) {
+  return Object.values(conns[name] ?? {}).flatMap((outs) => (Array.isArray(outs) ? outs.flat() : [])).filter((c) => c && typeof c.node === 'string');
+}
+
+// Pure: computes the change that connects a workflow to Mibo. It never mutates its input.
+export function planN8nChange(wf, { after, nodeN8nUrl, miboUrl, nodeKeyName = 'N8N_API_KEY' } = {}) {
+  const nodes = Array.isArray(wf.nodes) ? wf.nodes : [];
+  const conns = wf.connections && typeof wf.connections === 'object' ? wf.connections : {};
+  const warnings = [];
+  if (nodes.some((n) => n.type === 'n8n-nodes-base.executeWorkflowTrigger')) {
+    return { status: 'refused', reason: 'sub-workflow', changes: [], warnings };
+  }
+  if (nodes.some((n) => n.type === 'n8n-nodes-base.executeWorkflow')) warnings.push('calls-sub-workflows');
+  if (wf.active === true) warnings.push('workflow-active');
+  const triggers = nodes.filter((n) => /trigger$|webhook$/i.test(n.type ?? '') && n.type !== 'n8n-nodes-base.manualTrigger');
+  if (triggers.length === 0) warnings.push('no-message-trigger');
+  const next = { nodes: structuredClone(nodes), connections: structuredClone(conns) };
+  const changes = [];
+  const byName = new Map(next.nodes.map((n) => [n.name, n]));
+
+  // Return Intermediate Steps on every AI Agent that has tools wired in.
+  for (const agent of next.nodes.filter((n) => n.type === AGENT_TYPE)) {
+    const hasTools = Object.entries(conns).some(([, outs]) => (outs.ai_tool ?? []).flat().some((c) => c?.node === agent.name));
+    if (!hasTools) continue;
+    const options = agent.parameters?.options && typeof agent.parameters.options === 'object' ? agent.parameters.options : {};
+    if (options.returnIntermediateSteps === true) continue;
+    agent.parameters = { ...agent.parameters, options: { ...options, returnIntermediateSteps: true } };
+    changes.push({ kind: 'set-option', option: 'returnIntermediateSteps', from: options.returnIntermediateSteps ?? null, to: true, untrustedContent: { node: agent.name } });
+  }
+
+  const incoming = new Set(Object.keys(conns).flatMap((n) => (conns[n].main ?? []).flat().map((c) => c?.node)));
+  const existing = next.nodes.find(isMiboNode);
+  if (next.nodes.filter(isMiboNode).length > 1) warnings.push('multiple-mibo-nodes');
+  if (existing?.disabled === true) warnings.push('mibo-node-disabled');
+  const terminals = next.nodes.filter((n) => !isMiboNode(n) && n.type !== 'n8n-nodes-base.stickyNote' && outgoing(conns, n.name).length === 0);
+
+  let anchor = null;
+  if (!existing || !incoming.has(existing.name)) {
+    if (after !== undefined) {
+      anchor = byName.get(after) ?? null;
+      if (!anchor) return { status: 'refused', reason: 'after-node-not-found', changes: [], warnings };
+    } else if (terminals.length === 1) anchor = terminals[0];
+    else if (terminals.length > 1 || nodes.length > 0) {
+      return { status: 'needs-choice', changes, warnings, terminals: terminals.map((n) => ({ untrustedContent: { name: n.name } })) };
+    }
+  }
+
+  let miboName = existing?.name;
+  let credential = 'existing';
+  if (!existing) {
+    miboName = 'Mibo Testing';
+    for (let i = 2; byName.has(miboName); i++) miboName = `Mibo Testing ${i}`;
+    const [ax, ay] = anchor?.position ?? [0, 0];
+    const hasChat = nodes.some((n) => n.type === '@n8n/n8n-nodes-langchain.chatTrigger');
+    // A Webhook that answers with the last node would otherwise return the trace summary instead of the reply.
+    const lastNodeWebhook = nodes.some((n) => n.type === 'n8n-nodes-base.webhook' && n.parameters?.responseMode === 'lastNode');
+    const passInput = hasChat || lastNodeWebhook;
+    if (lastNodeWebhook) warnings.push('response-gains-miboTrace');
+    const hex = createHash('sha256').update(`${wf.id}:mibo`).digest('hex');
+    const id = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+    const node = {
+      id,
+      name: miboName,
+      type: MIBO_NODE_TYPE,
+      typeVersion: 1,
+      position: [ax + 240, ay],
+      parameters: passInput ? { options: { includeInputData: true } } : {},
+      credentials: { [MIBO_CRED_TYPE]: { id: CRED_PLACEHOLDER, name: 'Mibo Testing API' } },
+      onError: 'continueRegularOutput',
+    };
+    next.nodes.push(node);
+    credential = 'create';
+    changes.push({ kind: 'add-node', type: MIBO_NODE_TYPE, typeVersion: 1, onError: node.onError, includeInputData: passInput, untrustedContent: { node: miboName } });
+  } else if (!existing.credentials?.[MIBO_CRED_TYPE]?.id) {
+    existing.credentials = { ...existing.credentials, [MIBO_CRED_TYPE]: { id: CRED_PLACEHOLDER, name: 'Mibo Testing API' } };
+    credential = 'create';
+    changes.push({ kind: 'assign-credential', untrustedContent: { node: miboName } });
+  }
+  if (anchor) {
+    const outs = next.connections[anchor.name] ?? {};
+    const main = Array.isArray(outs.main) ? outs.main : [[]];
+    main[0] = [...(main[0] ?? []), { node: miboName, type: 'main', index: 0 }];
+    next.connections[anchor.name] = { ...outs, main };
+    changes.push({ kind: 'connect', untrustedContent: { from: anchor.name, to: miboName } });
+  }
+  if (credential === 'create') {
+    changes.push({ kind: 'create-credential', type: MIBO_CRED_TYPE, miboUrl, n8nBaseUrl: nodeN8nUrl, storesN8nKeyFrom: nodeKeyName });
+  }
+  const planId = createHash('sha256').update(JSON.stringify([wf.id, wf.nodes, wf.connections, after ?? null, nodeN8nUrl ?? null, miboUrl ?? null, nodeKeyName])).digest('hex').slice(0, 32);
+  return { status: changes.length ? 'changes' : 'no-change', changes, warnings, credential, next, planId };
+}
+
+// The host with its port always spelled out, so the default port compares the same on both sides.
+function hostWithPort(u) {
+  return `${u.hostname}:${u.port || (u.protocol === 'https:' ? 443 : 80)}`.toLowerCase();
+}
+
+// The n8n base URL comes only from the helper's own environment or the user's explicit answer, never from a project file.
+// The user confirms the host once per run. The n8n key goes only to that host, and no request follows a redirect.
+function resolveN8n(ctx, opts) {
+  const raw = ctx.env.N8N_BASE_URL || opts['n8n-url'];
+  if (!raw) throw new MiboError('NO_N8N_URL', 'Set N8N_BASE_URL in your shell, or pass the address the user gave with --n8n-url. The helper never reads it from a project file.');
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new MiboError('INVALID_N8N_URL', 'The n8n address is not a valid URL.');
+  }
+  if (u.username || u.password || u.search || u.hash || u.pathname !== '/') {
+    throw new MiboError('INVALID_N8N_URL', 'The n8n address must be an origin only, such as https://example.app.n8n.cloud, with no path, credentials, query or fragment.');
+  }
+  if (u.protocol !== 'https:' && !isLoopbackOrigin(u.origin)) {
+    throw new MiboError('N8N_HTTPS_REQUIRED', 'An n8n host that is not loopback must use https. A loopback host must use http://127.0.0.1:<port>, http://[::1]:<port> or http://localhost:<port>.');
+  }
+  const host = hostWithPort(u);
+  const given = String(opts['confirm-host'] ?? '').trim().toLowerCase();
+  if ((/:\d+$/.test(given) ? given : `${given}:${u.protocol === 'https:' ? 443 : 80}`) !== host) {
+    throw new MiboError('HOST_UNCONFIRMED', `The n8n host is ${host}. Show it to the user. After the user confirms it, run again with --confirm-host ${host}.`);
+  }
+  const key = ctx.env.N8N_API_KEY;
+  if (!key) throw new MiboError('NO_N8N_KEY', 'Set N8N_API_KEY in your shell. The user creates it in n8n under Settings, n8n API. Never ask for it in chat.');
+  secretsFor(ctx, key);
+  const nodeKey = ctx.env.N8N_NODE_API_KEY?.trim() || null;
+  secretsFor(ctx, nodeKey);
+  return { origin: u.origin, host, key, nodeKey, loopback: isLoopbackOrigin(u.origin) };
+}
+
+// Reads the body in chunks and stops at the cap, so an oversized answer is never held in memory.
+async function readCapped(res, cap) {
+  if (!res.body) return res.text();
+  const reader = res.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > cap) {
+      await reader.cancel().catch(() => {});
+      throw new MiboError('BAD_RESPONSE', 'The n8n response was too large.');
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function n8nRequest(ctx, n8n, method, route, body) {
+  if (!N8N_ROUTE.test(route)) throw new MiboError('BAD_ROUTE', 'Invalid route.');
+  let res;
+  try {
+    res = await ctx.fetch(`${n8n.origin}${route}`, {
+      method,
+      redirect: 'manual',
+      headers: { accept: 'application/json', 'x-n8n-api-key': n8n.key, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(N8N_TIMEOUT_MS),
+    });
+  } catch (e) {
+    throw new MiboError('N8N_UNREACHABLE', e?.name === 'TimeoutError' ? 'The n8n request timed out.' : 'The helper could not reach n8n.', { transient: true });
+  }
+  if (res.status >= 300 && res.status < 400) {
+    throw new MiboError('REDIRECT_REFUSED', `n8n answered with a redirect (${res.status}). The helper never follows one.`, { status: res.status });
+  }
+  const text = await readCapped(res, MAX_BODY_BYTES * 8);
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    if (res.ok) throw new MiboError('BAD_RESPONSE', `n8n answered with a non-JSON body (${res.status}).`, { status: res.status });
+  }
+  if (res.ok) return json;
+  const codes = { 401: 'N8N_UNAUTHORIZED', 403: 'N8N_FORBIDDEN', 404: 'N8N_NOT_FOUND' };
+  const hints = {
+    401: 'n8n rejected the n8n API key. Create a new one in n8n under Settings, n8n API.',
+    403: 'n8n refused the request. The key may lack a scope. See references/api-mode.md for the scopes.',
+    404: 'n8n has no such workflow or route.',
+  };
+  throw new MiboError(codes[res.status] ?? 'N8N_HTTP_ERROR', hints[res.status] ?? `n8n answered ${res.status}.`, {
+    status: res.status,
+    details: { untrustedContent: { message: typeof json?.message === 'string' ? json.message : null } },
+  });
+}
+
+function n8nBackupDir(dir) {
+  const p = path.join(dir, '.mibo', 'n8n-backups');
+  guardMibo(dir, 'n8n-backups/x');
+  refuseSymlink(p, '.mibo/n8n-backups');
+  fs.mkdirSync(p, { recursive: true, mode: 0o700 });
+  return p;
+}
+
+function writeN8nBackup(dir, name, record) {
+  ensureMiboDir(dir);
+  const d = n8nBackupDir(dir);
+  writeSecretFile(dir, path.join(d, name), `${JSON.stringify(record, null, 2)}\n`);
+}
+
+function listN8nBackups(dir, id) {
+  const d = path.join(dir, '.mibo', 'n8n-backups');
+  if (!lstatOrNull(d)) return [];
+  const re = new RegExp(`^${id}-(\\d+)\\.json$`);
+  return fs.readdirSync(d).map((n) => ({ n, t: Number(re.exec(n)?.[1]) })).filter((x) => Number.isFinite(x.t)).sort((a, b) => b.t - a.t).map((x) => x.n);
+}
+
+function referencesCredential(wf, credentialId) {
+  return (wf.nodes ?? []).some((n) => Object.values(n.credentials ?? {}).some((c) => c?.id === credentialId));
+}
+
+function pruneN8nBackups(dir, id, keep = 10) {
+  for (const name of listN8nBackups(dir, id).slice(keep)) {
+    const file = path.join(dir, '.mibo', 'n8n-backups', name);
+    if (lstatOrNull(file)?.isFile()) fs.rmSync(file, { force: true });
+  }
+}
+
+function putBody(wf) {
+  const settings = Object.fromEntries(N8N_SETTINGS.filter((k) => wf.settings && k in wf.settings).map((k) => [k, wf.settings[k]]));
+  return { name: wf.name, nodes: wf.nodes, connections: wf.connections, settings, ...(wf.staticData ? { staticData: wf.staticData } : {}) };
+}
+
+function workflowView(wf) {
+  return { id: wf.id, active: wf.active === true, untrustedContent: { name: wf.name } };
+}
+
+// A key issued by another origin than the selected Mibo API cannot be checked here. It is still the user's key to hand to n8n.
+async function miboKeyState(ctx, dir, key) {
+  const origin = resolveOrigin(ctx.env);
+  if (keyOriginFor(dir, key) !== origin) return 'unchecked-other-origin';
+  return verifyKey(ctx, origin, key);
+}
+
+function nodeUrls(ctx, dir, n8n, opts, key) {
+  let nodeN8nUrl = `${n8n.origin}/api/v1`;
+  if (opts['node-n8n-url'] !== undefined) {
+    // The n8n key is stored in a credential that sends it to this address, so it must be the confirmed host or a loopback address.
+    let u;
+    try {
+      u = new URL(opts['node-n8n-url']);
+    } catch {
+      throw new MiboError('USAGE', '--node-n8n-url must be a URL.');
+    }
+    const plain = !u.username && !u.password && !u.search && !u.hash && (u.pathname === '/' || u.pathname === '/api/v1');
+    const loopbackHost = ['127.0.0.1', '[::1]', 'localhost'].includes(u.hostname);
+    const sameHost = u.origin === n8n.origin;
+    if (!plain || !['http:', 'https:'].includes(u.protocol) || !(sameHost || (loopbackHost && u.protocol === 'http:'))) {
+      throw new MiboError('NODE_URL_REFUSED', '--node-n8n-url must be the confirmed n8n host, or a loopback http address such as http://localhost:5678 for n8n in a container, with no credentials, query or fragment.');
+    }
+    nodeN8nUrl = `${u.origin}/api/v1`;
+  }
+  const issuedBy = key ? keyOriginFor(dir, key) : PROD_API;
+  return { nodeN8nUrl, nodeKeyName: n8n.nodeKey ? 'N8N_NODE_API_KEY' : 'N8N_API_KEY', miboUrl: issuedBy.replace(/^http:\/\/(?:127\.0\.0\.1|\[::1\])/, 'http://localhost') };
+}
+
+function planView(plan, wf, n8n, urls) {
+  return {
+    ok: true,
+    command: 'n8n',
+    workflow: workflowView(wf),
+    host: n8n.host,
+    status: plan.status,
+    ...(plan.reason ? { reason: plan.reason } : {}),
+    ...(plan.planId ? { planId: plan.planId } : {}),
+    changes: plan.changes,
+    ...(plan.terminals ? { terminalNodes: plan.terminals, hint: 'Several nodes end the workflow. Ask the user which one the Mibo node follows, then run plan again with --after <node name>.' } : {}),
+    warnings: plan.warnings,
+    ...(plan.warnings.length ? { warningNotes: Object.fromEntries(plan.warnings.map((w) => [w, WARNING_NOTES[w]]).filter(([, v]) => v)) } : {}),
+    ...(plan.credential === 'create'
+      ? { credential: { action: 'create', type: MIBO_CRED_TYPE, sendsTo: n8n.host, fields: ['apiKey', 'miboUrl', 'n8nApiKey', 'n8nBaseUrl'], miboUrl: urls.miboUrl, n8nBaseUrl: urls.nodeN8nUrl, n8nKeyStored: urls.nodeKeyName } }
+      : {}),
+  };
+}
+
+async function cmdN8n(ctx, dir, opts, rest) {
+  const [action, id] = rest;
+  if (!['plan', 'apply', 'verify', 'rollback'].includes(action) || !id || !ID_RE.test(id)) {
+    throw new MiboError('USAGE', 'Usage: mibo.mjs n8n <plan|apply|verify|rollback> <workflowId> --confirm-host <host> [--n8n-url <origin>]');
+  }
+  const n8n = resolveN8n(ctx, opts);
+  const key = readEnvKey(dir);
+  if (key && !KEY_RE.test(key)) throw new MiboError('BAD_KEY', 'MIBO_API_KEY in .env has an unexpected shape.');
+  secretsFor(ctx, key);
+  const wfRoute = `/api/v1/workflows/${id}`;
+
+  if (action === 'rollback') return cmdN8nRollback(ctx, dir, n8n, opts, id, wfRoute);
+
+  const urls = nodeUrls(ctx, dir, n8n, opts, key);
+  const wf = await n8nRequest(ctx, n8n, 'GET', wfRoute);
+  if (!wf || typeof wf !== 'object' || !Array.isArray(wf.nodes)) throw new MiboError('BAD_RESPONSE', 'n8n returned an unexpected workflow.');
+  const plan = planN8nChange(wf, { after: opts.after, ...urls });
+
+  if (action === 'plan') return { ...planView(plan, wf, n8n, urls), action };
+  if (action === 'verify') {
+    const keyState = key ? await miboKeyState(ctx, dir, key) : 'missing';
+    return {
+      ok: plan.status === 'no-change' && keyState !== 'invalid' && keyState !== 'expired',
+      command: 'n8n',
+      action,
+      workflow: workflowView(wf),
+      status: plan.status === 'no-change' ? 'connected' : plan.status === 'refused' ? 'refused' : 'incomplete',
+      remaining: plan.changes,
+      warnings: plan.warnings,
+      miboKey: keyState,
+      next: 'Run the workflow once for real, then confirm the trace with wait-trace.',
+    };
+  }
+
+  // apply
+  if (plan.status !== 'changes') return { ...planView(plan, wf, n8n, urls), action };
+  if (opts.plan !== plan.planId) {
+    throw new MiboError('PLAN_MISMATCH', 'The workflow changed since the plan the user saw, or --plan is missing. Run plan again, show the diff and ask again.');
+  }
+  let credentialId = null;
+  if (plan.credential === 'create') {
+    if (!key) throw new MiboError('NO_KEY', 'No MIBO_API_KEY in .env. Run mibo-connect first.');
+    const state = await miboKeyState(ctx, dir, key);
+    if (state === 'invalid' || state === 'expired') throw new MiboError('MIBO_KEY_REJECTED', `Mibo reports the key in .env as ${state}. Run mibo-connect, then try again.`);
+  }
+  const stamp = `${id}-${ctx.now()}.json`;
+  writeN8nBackup(dir, stamp, { version: 1, workflowId: id, host: n8n.host, createdCredentialId: null, appliedVersionId: null, workflow: wf });
+  const next = plan.next;
+  try {
+    if (plan.credential === 'create') {
+      const created = await n8nRequest(ctx, n8n, 'POST', '/api/v1/credentials', {
+        name: 'Mibo Testing API',
+        type: MIBO_CRED_TYPE,
+        data: { apiKey: key, miboUrl: urls.miboUrl, n8nApiKey: n8n.nodeKey ?? n8n.key, n8nBaseUrl: urls.nodeN8nUrl },
+      });
+      if (typeof created?.id !== 'string' || !ID_RE.test(created.id)) throw new MiboError('BAD_RESPONSE', 'n8n returned an unexpected credential.');
+      credentialId = created.id;
+      writeN8nBackup(dir, stamp, { version: 1, workflowId: id, host: n8n.host, createdCredentialId: credentialId, appliedVersionId: null, workflow: wf });
+      for (const n of next.nodes.filter(isMiboNode)) {
+        if (n.credentials?.[MIBO_CRED_TYPE]?.id === CRED_PLACEHOLDER) n.credentials[MIBO_CRED_TYPE] = { id: credentialId, name: 'Mibo Testing API' };
+      }
+    }
+    let put;
+    try {
+      put = await n8nRequest(ctx, n8n, 'PUT', wfRoute, putBody({ ...wf, nodes: next.nodes, connections: next.connections }));
+    } catch (e) {
+      // A timeout can hide a PUT that n8n applied. Read the workflow again before touching the credential.
+      const now = await n8nRequest(ctx, n8n, 'GET', wfRoute).catch(() => null);
+      if (!now) throw e;
+      const landed = credentialId ? referencesCredential(now, credentialId) : planN8nChange(now, { after: opts.after, ...urls }).status === 'no-change';
+      if (!landed) throw e;
+      put = now;
+    }
+    writeN8nBackup(dir, stamp, { version: 1, workflowId: id, host: n8n.host, createdCredentialId: credentialId, appliedVersionId: put?.versionId ?? null, workflow: wf });
+  } catch (e) {
+    // The credential is removed only when the workflow does not reference it. When the read-back fails, it stays and can be removed by rollback.
+    if (credentialId) {
+      const now = await n8nRequest(ctx, n8n, 'GET', wfRoute).catch(() => null);
+      if (now && !referencesCredential(now, credentialId)) await n8nRequest(ctx, n8n, 'DELETE', `/api/v1/credentials/${credentialId}`).catch(() => {});
+    }
+    throw e;
+  }
+  const warnings = [];
+  try {
+    pruneN8nBackups(dir, id);
+  } catch {
+    warnings.push('backup-prune-failed');
+  }
+  const after = await n8nRequest(ctx, n8n, 'GET', wfRoute);
+  const check = planN8nChange(after, { after: opts.after, ...urls });
+  return {
+    ok: check.status === 'no-change',
+    command: 'n8n',
+    action,
+    workflow: workflowView(after),
+    status: check.status === 'no-change' ? 'applied' : 'applied-unverified',
+    changes: plan.changes,
+    remaining: check.changes,
+    backup: `.mibo/n8n-backups/${stamp}`,
+    rollback: `n8n rollback ${id}`,
+    ...(warnings.length ? { warnings } : {}),
+    next: 'Run the workflow once for real, then confirm the trace with wait-trace.',
+  };
+}
+
+async function cmdN8nRollback(ctx, dir, n8n, opts, id, wfRoute) {
+  const names = listN8nBackups(dir, id);
+  const name = opts.backup ?? names[0];
+  if (!name || !new RegExp(`^${id}-\\d+\\.json$`).test(name)) throw new MiboError('NO_BACKUP', `No backup for workflow ${id} in .mibo/n8n-backups/.`);
+  const rec = readMiboJson(dir, `n8n-backups/${name}`);
+  if (rec?.version !== 1 || rec.workflowId !== id || !rec.workflow || !Array.isArray(rec.workflow.nodes)) throw invalid(`n8n-backups/${name}`);
+  if (rec.host !== n8n.host) throw new MiboError('HOST_MISMATCH', 'The backup was taken from another n8n host than the one confirmed now.');
+  const current = await n8nRequest(ctx, n8n, 'GET', wfRoute);
+  if (rec.appliedVersionId && current?.versionId !== rec.appliedVersionId && !opts.force) {
+    throw new MiboError('CHANGED_SINCE_APPLY', 'The workflow changed after the helper applied its edit, so a rollback would discard those changes. Ask the user, then run again with --force.');
+  }
+  await n8nRequest(ctx, n8n, 'PUT', wfRoute, putBody(rec.workflow));
+  let credential = 'kept';
+  if (opts['delete-credential'] && rec.createdCredentialId && ID_RE.test(rec.createdCredentialId)) {
+    await n8nRequest(ctx, n8n, 'DELETE', `/api/v1/credentials/${rec.createdCredentialId}`);
+    credential = 'deleted';
+  }
+  return { ok: true, command: 'n8n', action: 'rollback', status: 'restored', workflow: workflowView(rec.workflow), backup: `.mibo/n8n-backups/${name}`, credential };
+}
+
 // ---------- entry ----------
 
 const SPECS = {
@@ -1083,8 +1521,9 @@ const SPECS = {
   confirm: { dir: 'value' },
   check: { dir: 'value', service: 'value' },
   logout: { dir: 'value' },
-  traces: { dir: 'value', service: 'value' },
-  'wait-trace': { dir: 'value', service: 'value', timeout: 'value', since: 'value' },
+  traces: { dir: 'value', service: 'value', workflow: 'value' },
+  'wait-trace': { dir: 'value', service: 'value', workflow: 'value', timeout: 'value', since: 'value' },
+  n8n: { dir: 'value', 'n8n-url': 'value', 'confirm-host': 'value', after: 'value', plan: 'value', 'node-n8n-url': 'value', backup: 'value', force: 'bool', 'delete-credential': 'bool' },
   version: {},
 };
 
@@ -1115,6 +1554,7 @@ export async function run(argv, overrides = {}) {
     else if (command === 'check') result = await cmdCheck(ctx, dir, opts);
     else if (command === 'traces') result = await cmdTraces(ctx, dir, opts);
     else if (command === 'wait-trace') result = await cmdWaitTrace(ctx, dir, opts);
+    else if (command === 'n8n') result = await cmdN8n(ctx, dir, opts, rest);
     else result = await cmdLogout(ctx, dir);
     ctx.emit(ctx.stdout, result);
     return 0;
