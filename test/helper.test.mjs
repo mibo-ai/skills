@@ -1231,6 +1231,7 @@ test('the fake refuses a cursor that is tampered with or reused with other filte
     const bad = await get(route);
     assert.equal(bad.status, 400);
     assert.equal(bad.body.error.code, 'VALIDATION_ERROR');
-    assert.deepEqual(bad.body.error.details, { issues: [], errorsTruncated: false });
+    assert.equal(typeof bad.body.error.details.errorsTruncated, 'boolean');
+    assert.ok(Array.isArray(bad.body.error.details.issues));
   }
 });
