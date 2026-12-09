@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isLoopbackOrigin, request, resolveOrigin, run } from '../shared/mibo.mjs';
+import { isLoopbackOrigin, render, request, resolveOrigin, run } from '../shared/mibo.mjs';
 import { startFakeMibo } from './fake-mibo/server.mjs';
 
 // Test safety: no test may reach a host that is not loopback. The helper defaults to production,
@@ -644,7 +644,17 @@ test('check surfaces the daily limit code', async (t) => {
   h.fake.checksToday = 20;
   const r = await h.go(['check']);
   assert.equal(r.last.error.code, 'SETUP_CHECK_LIMIT_REACHED');
-  assert.equal(r.last.error.retryAfter, 3600);
+  assert.equal(r.last.error.retryAfter, h.fake.secondsToUtcMidnight());
+  assert.equal(h.fake.checksToday, 20, 'a refused check uses none of the allowance');
+});
+
+test('check treats the unknown_service placeholder as an absent name', async (t) => {
+  const h = await setup(t);
+  h.fake.auto = { afterPolls: 1, outcome: 'approved' };
+  await connect(h);
+  const r = await h.go(['check', '--service', 'unknown_service']);
+  assert.equal(r.last.ok, true);
+  assert.equal(r.last.agent, null);
 });
 
 test('logout revokes the token, removes the file and leaves the key', async (t) => {
@@ -985,4 +995,11 @@ test('truncated is true when a stored name or email was cut', async (t) => {
   const ok = await setup(t);
   ok.fake.auto = { afterPolls: 1, outcome: 'approved' };
   assert.equal((await login(ok)).last.untrustedContent.truncated, false);
+});
+
+test('render keeps a stored test whole inside an envelope and cuts plain text', () => {
+  const long = 'x'.repeat(9000);
+  const out = render({ note: long, untrustedContent: { content: { scenario: long } } });
+  assert.equal(out.note.length, 4000);
+  assert.equal(out.untrustedContent.content.scenario.length, 9000);
 });

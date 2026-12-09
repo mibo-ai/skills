@@ -69,7 +69,8 @@ const HAS_CONTROL = new RegExp(CONTROL.source, 'u');
 
 // Strips terminal control characters from every string and labels each untrustedContent envelope.
 export function render(value, inEnvelope = false) {
-  if (typeof value === 'string') return value.replace(CONTROL, ' ').slice(0, 4000);
+  // A stored test is never cut by Mibo, because the caller edits it and sends it back, so inside an envelope the cap is the 100 KiB save limit.
+  if (typeof value === 'string') return value.replace(CONTROL, ' ').slice(0, inEnvelope ? 102400 : 4000);
   if (Array.isArray(value)) return value.map((v) => render(v, inEnvelope));
   if (value && typeof value === 'object') {
     const out = {};
@@ -568,7 +569,7 @@ async function cmdDoctor(ctx, dir) {
         count: list.length,
         withoutTrace: list.filter((a) => a.lastTraceAt == null).length,
         more: Boolean(agents.data?.nextCursor),
-        items: list.map((a) => ({ id: a.id, state: a.state, lastTraceAt: a.lastTraceAt, activeTestCount: a.activeTestCount, untrustedContent: a.untrustedContent })),
+        items: list.map((a) => ({ id: a.id, type: a.type ?? null, state: a.state, archived: a.archived, lastTraceAt: a.lastTraceAt, lastConnectionCheckAt: a.lastConnectionCheckAt ?? null, activeTestCount: a.activeTestCount, withoutContent: a.withoutContent ?? null, untrustedContent: a.untrustedContent })),
       };
     } catch (e) {
       if (e instanceof MiboError && ['UNAUTHORIZED', 'SETUP_TOKEN_EXPIRED'].includes(e.code)) {

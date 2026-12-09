@@ -32,10 +32,17 @@ export async function startFakeMibo(options = {}) {
     auto: null, // { afterPolls, outcome, ...approveOptions }
   };
 
+  const secondsToUtcMidnight = () => {
+    const now = new Date();
+    return Math.ceil((Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1) - now.getTime()) / 1000);
+  };
+  fake.secondsToUtcMidnight = secondsToUtcMidnight;
+
   const envelope = (data) => ({ success: true, data, timestamp: new Date().toISOString() });
+  // A validation failure always carries the split issue list, as every helper route does.
   const failure = (code, message = 'Request failed') => ({
     success: false,
-    error: { code, message },
+    error: code === 'VALIDATION_ERROR' ? { code, message: 'Validation failed', details: { issues: [], errorsTruncated: false } } : { code, message },
     requestId: `req-${hex(4)}`,
     timestamp: new Date().toISOString(),
   });
@@ -157,11 +164,17 @@ export async function startFakeMibo(options = {}) {
       if (!k) return { status: 401, body: failure('UNAUTHORIZED') };
       if (k.expired) return { status: 401, body: failure('API_KEY_EXPIRED') };
       const extra = Object.keys(body ?? {}).filter((f) => f !== 'client' && f !== 'serviceName');
-      if (!CLIENTS.includes(body?.client) || extra.length > 0) return { status: 400, body: failure('VALIDATION_ERROR') };
+      const tooLong = typeof body?.serviceName === 'string' && body.serviceName.trim().length > 255;
+      if (!CLIENTS.includes(body?.client) || extra.length > 0 || (body.serviceName !== undefined && typeof body.serviceName !== 'string') || tooLong) return { status: 400, body: failure('VALIDATION_ERROR') };
+      // The service name is absent when it is blank or the OTLP placeholder.
+      const named = typeof body.serviceName === 'string' && body.serviceName.trim() && body.serviceName.trim() !== 'unknown_service';
+      if (fake.config.readOnly) return { status: 402, body: failure('SUBSCRIPTION_REQUIRED') };
+      // A refused check uses none of the day's allowance.
+      if ((fake.checksToday ?? 0) >= 20) return { status: 429, body: failure('SETUP_CHECK_LIMIT_REACHED'), headers: { 'retry-after': String(secondsToUtcMidnight()) } };
+      if (named && !fake.agents.some((x) => x.serviceName === body.serviceName.trim()) && fake.config.agentLimit !== undefined && fake.agents.length >= fake.config.agentLimit) return { status: 403, body: failure('AGENT_LIMIT_REACHED') };
       fake.checksToday = (fake.checksToday ?? 0) + 1;
-      if (fake.checksToday > 20) return { status: 429, body: failure('SETUP_CHECK_LIMIT_REACHED'), headers: { 'retry-after': '3600' } };
       let agent = null;
-      if (typeof body.serviceName === 'string' && body.serviceName.trim()) {
+      if (named) {
         const name = body.serviceName.trim();
         let found = fake.agents.find((x) => x.serviceName === name);
         const created = !found;
@@ -191,7 +204,7 @@ export async function startFakeMibo(options = {}) {
             workspace: { id: t.workspaceId },
             untrustedContent: { notice: NOTICE, truncated: false, workspaceName: workspace.name },
             plan: { id: 'free', name: 'Free', historyDays: 7 },
-            readOnly: false,
+            readOnly: fake.config.readOnly === true,
             ownerEmailVerified: true,
             usage: { periodEndsAt: '2027-01-01T00:00:00.000Z', agents: { used: fake.agents.length, limit: 3 }, traces: { used: 0, limit: 500 }, aiEvaluations: { used: 0, limit: 100, remaining: 100 } },
             token: { id: t.id, client: t.client, expiresAt: t.expiresAt },
@@ -205,7 +218,8 @@ export async function startFakeMibo(options = {}) {
           body: envelope({
             agents: fake.agents.map((a) => ({
               id: a.id,
-              untrustedContent: { notice: NOTICE, truncated: false, name: a.serviceName, serviceName: a.serviceName },
+              untrustedContent: { notice: NOTICE, truncated: false, name: a.serviceName, serviceName: a.serviceName, workflowId: null },
+              type: 'custom',
               state: a.lastTraceAt ? 'receiving' : 'waiting',
               archived: false,
               lastTraceAt: a.lastTraceAt,
