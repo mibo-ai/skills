@@ -50,6 +50,7 @@ export async function startFakeMibo(options = {}) {
 
   // Offset cursors wrapped as opaque strings, with the route's limit rules.
   function paginate(url, items, fallback, max = 100) {
+    if (url.searchParams.has('offset')) return { error: true };
     const raw = url.searchParams.get('limit');
     const limit = raw === null ? fallback : Number(raw);
     if (!Number.isInteger(limit) || limit < 1 || limit > max) return { error: true };
@@ -268,18 +269,26 @@ export async function startFakeMibo(options = {}) {
         const agent = platformId ? fake.agents.find((a) => a.id === platformId) : null;
         if (platformId && !agent) return { status: 404, body: failure('PLATFORM_NOT_FOUND') };
         const start = url.searchParams.get('startDate');
+        const end = url.searchParams.get('endDate');
+        const verdict = url.searchParams.get('verdict');
+        const externalId = url.searchParams.get('externalId');
+        const dateBad = [start, end].some((d) => d !== null && !Number.isFinite(Date.parse(d)));
+        if (dateBad || (verdict !== null && !['checking', 'passed', 'failed', 'not_checked', 'no_test_covered'].includes(verdict)) || (externalId !== null && externalId.length > 255)) return { status: 400, body: failure('VALIDATION_ERROR') };
         const none = url.searchParams.get('content') === 'none';
         const rows = fake.traces
           .filter((x) => !platformId || x.platformId === platformId)
           .filter((x) => !start || Date.parse(x.receivedAt) >= Date.parse(start))
+          .filter((x) => !end || Date.parse(x.receivedAt) <= Date.parse(end))
+          .filter((x) => !verdict || (x.verdict ?? 'not_checked') === verdict)
+          .filter((x) => externalId === null || (x.externalId ?? x.id) === externalId)
           .sort((a, b) => Date.parse(b.receivedAt) - Date.parse(a.receivedAt))
           .map((x) => ({
             id: x.id,
             platformId: x.platformId,
             receivedAt: x.receivedAt,
             verdict: x.verdict ?? 'not_checked',
-            evaluationSkipReason: null,
-            guidance: null,
+            evaluationSkipReason: x.evaluationSkipReason ?? null,
+            guidance: x.guidance ?? null,
             hasToolCalls: x.hasToolCalls ?? false,
             untrustedContent: { notice: NOTICE, truncated: false, externalId: x.externalId ?? x.id, ...(none ? {} : { title: x.title ?? 'untitled' }), environment: x.environment ?? null },
           }));

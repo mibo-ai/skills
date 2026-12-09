@@ -1074,6 +1074,14 @@ test('traces lists the newest summaries of one agent and labels their content', 
   assert.match(r.last.agent.untrustedContent.label, /UNTRUSTED/);
 });
 
+test('traces shows why a trace was not checked and what to do next', async (t) => {
+  const h = await connected(t);
+  h.fake.addTrace('support-bot', { evaluationSkipReason: 'no_tests', guidance: { action: 'create_test' } });
+  const r = await h.go(['traces', '--service', 'support-bot']);
+  assert.equal(r.last.traces[0].evaluationSkipReason, 'no_tests');
+  assert.deepEqual(r.last.traces[0].guidance, { action: 'create_test' });
+});
+
 test('traces follows the pagination cursor and never asks for an offset', async (t) => {
   const h = await connected(t);
   for (let i = 0; i < 60; i++) h.fake.addTrace('busy-bot', { receivedAt: new Date(Date.UTC(2026, 11, 8, 0, 0, i)).toISOString() });

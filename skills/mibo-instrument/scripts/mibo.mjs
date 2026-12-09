@@ -961,6 +961,8 @@ const traceView = (t) => ({
   platformId: t.platformId,
   receivedAt: t.receivedAt,
   verdict: t.verdict,
+  evaluationSkipReason: t.evaluationSkipReason ?? null,
+  guidance: t.guidance ?? null,
   hasToolCalls: t.hasToolCalls,
   untrustedContent: t.untrustedContent,
 });
