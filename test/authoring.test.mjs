@@ -537,3 +537,34 @@ test('a replay past the token daily AI budget is refused with the numbers and sp
   assert.deepEqual(r.last.error.details, { usedToday: 50, perDay: 50, estimatedAiEvaluations: 1 });
   assert.equal(h.fake.replays.size, 0);
 });
+
+test('a replay row keeps a long truncated output string whole', async (t) => {
+  const h = await setup(t);
+  const agent = h.fake.addTrace('bot', {});
+  const test1 = h.fake.addTest(agent.id);
+  const long = JSON.stringify({ text: 'y'.repeat(12000) });
+  h.fake.replayPolls = 0;
+  const r = await h.go(['replay', test1.id, '--agent', agent.id]);
+  assert.equal(r.code, 0);
+  h.fake.replays.get(r.lines[0].replayId).rows[0].untrustedContent.output = long;
+  const again = await h.go(['replay-status', r.lines[0].replayId]);
+  assert.equal(again.last.rows[0].untrustedContent.output.length, long.length);
+});
+
+test('a replay or trace cursor from another request is refused as a validation error', async (t) => {
+  const h = await setup(t);
+  const agent = h.fake.addTrace('bot', {});
+  h.fake.replayPageSize = 1;
+  h.fake.addTrace('bot', {});
+  h.fake.replayPolls = 0;
+  const free = h.fake.addTest(agent.id);
+  const r = await h.go(['replay', free.id, '--agent', agent.id]);
+  const id = r.lines[0].replayId;
+  const get = (route) => fetch(`${h.fake.origin}${route}`, { headers: { authorization: `Bearer ${h.token}` } }).then(async (x) => ({ status: x.status, body: await x.json() }));
+  const page = await get(`/public/setup/replays/${id}`);
+  const cursor = encodeURIComponent(page.body.data.nextCursor);
+  assert.equal((await get(`/public/setup/replays/${id}?cursor=${cursor}`)).status, 200);
+  const other = await get(`/public/setup/replays/${id}?content=none&cursor=${cursor}`);
+  assert.equal(other.status, 400);
+  assert.equal(other.body.error.code, 'VALIDATION_ERROR');
+});

@@ -300,14 +300,9 @@ export function installAuthoring(fake, { envelope, failure, paginate }) {
 
   // A cursor page over `items` without an agent-style limit parameter.
   function paginateRaw(url, items, size) {
-    let offset = 0;
-    const cursor = url.searchParams.get('cursor');
-    if (cursor !== null) {
-      const mm = /^c(\d{1,6})$/.exec(Buffer.from(cursor, 'base64').toString('utf8'));
-      if (!mm) return null;
-      offset = Number(mm[1]);
-    }
-    return { first: offset === 0, items: items.slice(offset, offset + size), nextCursor: offset + size < items.length ? Buffer.from(`c${offset + size}`).toString('base64') : null };
+    const offset = fake.readCursor(url);
+    if (offset === null) return null;
+    return { first: offset === 0, items: items.slice(offset, offset + size), nextCursor: offset + size < items.length ? fake.cursorFor(url, offset + size) : null };
   }
 
   function startReplay(body, url) {
