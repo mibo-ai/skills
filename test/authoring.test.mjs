@@ -22,6 +22,14 @@ afterEach(() => assert.deepEqual(violations.splice(0), [], 'a test tried to reac
 process.env.GIT_CONFIG_GLOBAL = '/dev/null';
 process.env.GIT_CONFIG_NOSYSTEM = '1';
 
+// The digest a validate run prints is what the user approved. Save only runs with it.
+async function approvalFor(h, file) {
+  const v = await h.go(['test', 'validate', file]);
+  assert.equal(v.last.valid, true);
+  return v.last.approvalDigest;
+}
+const saveApproved = async (h, file, extra = []) => h.go(['test', 'save', file, '--approve', await approvalFor(h, file), ...extra]);
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[78][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 async function setup(t) {
@@ -183,15 +191,25 @@ test('save validates first, never sends an invalid test and needs cost confirmat
   assert.equal(invalid.last.reason, 'validation-failed');
   assert.equal(h.fake.requests.filter((q) => q.method === 'POST' && q.path === '/public/setup/tests').length, 0);
 
-  const refused = await h.go(['test', 'save', h.file('paid.json', judged(agent.id))]);
+  const paidFile = h.file('paid.json', judged(agent.id));
+  const unapproved = await h.go(['test', 'save', paidFile, '--confirm-cost', 'ai_evaluations']);
+  assert.equal(unapproved.last.saved, false);
+  assert.equal(unapproved.last.reason, 'approval-required');
+  assert.equal(unapproved.last.tests[0].cost.aiEvaluationsPerMatchingTrace, 1);
+  assert.match(unapproved.last.approvalDigest, /^[0-9a-f]{64}$/);
+  assert.equal(h.fake.tests.length, 0);
+
+  const approve = await approvalFor(h, paidFile);
+  const refused = await h.go(['test', 'save', paidFile, '--approve', approve]);
   assert.equal(refused.last.error.code, 'TEST_COST_CONFIRMATION_REQUIRED');
+  assert.match(refused.last.error.message, /1 per matching trace/);
   assert.equal(refused.last.error.details.tests[0].class, 'ai_evaluations');
   assert.equal(h.fake.tests.length, 0);
 
-  const wrong = await h.go(['test', 'save', h.file('paid.json', judged(agent.id)), '--confirm-cost', 'classifier']);
+  const wrong = await h.go(['test', 'save', paidFile, '--approve', approve, '--confirm-cost', 'classifier']);
   assert.equal(wrong.last.error.code, 'TEST_COST_CONFIRMATION_REQUIRED');
 
-  const ok = await h.go(['test', 'save', h.file('paid.json', judged(agent.id)), '--confirm-cost', 'ai_evaluations']);
+  const ok = await h.go(['test', 'save', paidFile, '--approve', approve, '--confirm-cost', 'ai_evaluations']);
   assert.equal(ok.last.saved, true);
   assert.equal(ok.last.tests[0].created, true);
   assert.equal(ok.last.tests[0].costClass, 'ai_evaluations');
@@ -205,11 +223,11 @@ test('a free test ignores the cost flag and a retry of the same file saves nothi
   const h = await setup(t);
   const agent = h.fake.addTrace('bot', {});
   const f = h.file('free.json', orderTest(agent.id));
-  const first = await h.go(['test', 'save', f, '--confirm-cost', 'ai_evaluations']);
+  const first = await saveApproved(h, f, ['--confirm-cost', 'ai_evaluations']);
   assert.equal(first.last.tests[0].created, true);
   const sent = h.fake.requests.filter((q) => q.method === 'POST' && q.path === '/public/setup/tests').at(-1).body.testCases[0];
   assert.equal(sent.confirmedCostClass, undefined);
-  const again = await h.go(['test', 'save', f]);
+  const again = await saveApproved(h, f);
   assert.equal(again.last.tests[0].created, false);
   assert.equal(again.last.tests[0].id, first.last.tests[0].id);
   assert.equal(h.fake.tests.length, 1);
@@ -223,8 +241,8 @@ test('a confirmed cost class never travels in a file, and a retry without the fl
   const seeded = h.fake.addTest(agent.id);
   assert.equal((await h.go(['test', 'edit', seeded.id, h.file('b.json', { confirmedCostClass: 'free' }), '--version', '1'])).last.error.code, 'USAGE');
   const f = h.file('paid.json', judged(agent.id));
-  const first = await h.go(['test', 'save', f, '--confirm-cost', 'ai_evaluations']);
-  const retry = await h.go(['test', 'save', f]);
+  const first = await saveApproved(h, f, ['--confirm-cost', 'ai_evaluations']);
+  const retry = await saveApproved(h, f);
   assert.equal(retry.last.saved, true);
   assert.equal(retry.last.tests[0].created, false);
   assert.equal(retry.last.tests[0].id, first.last.tests[0].id);
@@ -275,10 +293,10 @@ test('edit, disable and enable use the loaded version, store a revision and neve
   const off = await h.go(['test', 'disable', seeded.id, '--version', '3']);
   assert.deepEqual([off.last.status, off.last.version], ['DISABLED', 4]);
   assert.equal(h.fake.revisions.length, 1);
-  const edit = await h.go(['test', 'edit', seeded.id, h.file('e.json', { name: 'Renamed' }), '--version', '4']);
+  const edit = await h.go(['test', 'edit', seeded.id, h.file('e.json', { name: 'Renamed' }), '--version', '4', '--agent', agent.id]);
   assert.equal(edit.last.version, 5);
   assert.equal(h.fake.tests[0].name, 'Renamed');
-  const on = await h.go(['test', 'enable', seeded.id, '--version', '5']);
+  const on = await h.go(['test', 'enable', seeded.id, '--version', '5', '--agent', agent.id]);
   assert.equal(on.last.status, 'ACTIVE');
   assert.equal((await h.go(['test', 'edit', seeded.id, h.file('e2.json', { version: 9 }), '--version', '6'])).last.error.code, 'USAGE');
   assert.equal((await h.go(['test', 'edit', seeded.id, h.file('e3.json', { id: 'x' }), '--version', '6'])).last.error.code, 'USAGE');
@@ -291,8 +309,17 @@ test('enabling a paid test needs the cost class and a workspace test is refused'
   const h = await setup(t);
   const agent = h.fake.addTrace('bot', {});
   const paid = h.fake.addTest(agent.id, { status: 'DISABLED', content: judged(agent.id).content });
-  assert.equal((await h.go(['test', 'enable', paid.id, '--version', '1'])).last.error.code, 'TEST_COST_CONFIRMATION_REQUIRED');
-  assert.equal((await h.go(['test', 'enable', paid.id, '--version', '1', '--confirm-cost', 'ai_evaluations'])).last.status, 'ACTIVE');
+  const dry = await h.go(['test', 'enable', paid.id, '--version', '1', '--agent', agent.id]);
+  assert.equal(dry.last.sent, false);
+  assert.equal(dry.last.reason, 'approval-required');
+  assert.equal(dry.last.cost.class, 'ai_evaluations');
+  assert.equal(h.fake.tests[0].status, 'DISABLED');
+  const noClass = await h.go(['test', 'enable', paid.id, '--version', '1', '--agent', agent.id, '--approve', dry.last.approvalDigest]);
+  assert.equal(noClass.last.error.code, 'COST_CLASS_MISMATCH');
+  const forged = await h.go(['test', 'enable', paid.id, '--version', '1', '--agent', agent.id, '--confirm-cost', 'ai_evaluations', '--approve', 'a'.repeat(64)]);
+  assert.equal(forged.last.error.code, 'APPROVAL_MISMATCH');
+  assert.equal(h.fake.tests[0].status, 'DISABLED');
+  assert.equal((await h.go(['test', 'enable', paid.id, '--version', '1', '--agent', agent.id, '--confirm-cost', 'ai_evaluations', '--approve', dry.last.approvalDigest])).last.status, 'ACTIVE');
   const shared = h.fake.addTest(agent.id, { scope: 'workspace' });
   assert.equal((await h.go(['test', 'disable', shared.id, '--version', '1'])).last.error.code, 'WORKSPACE_TEST_READ_ONLY');
 });
@@ -308,7 +335,7 @@ test('replay: a classifier test needs the exact estimate, a free one runs and ro
   const free = h.fake.addTest(agent.id);
   const r = await h.go(['replay', free.id, '--service', 'bot']);
   assert.equal(r.code, 0);
-  assert.equal(r.lines[0].status, 'starting');
+  assert.equal(r.lines[0].status, 'started');
   assert.match(r.lines[0].replayId, UUID);
   assert.equal(r.last.running, false);
   assert.equal(r.last.rows.length, 2);
@@ -368,7 +395,7 @@ test('a per-minute rate limit is retried once inside the named wait, a daily cap
   assert.equal(slow.last.error.retryAfter, 600);
   h.fake.failNext.push({ route: '/public/setup/tests', status: 429, code: 'SETUP_TEST_LIMIT_REACHED', retryAfter: 3 });
   const agent = h.fake.addTrace('bot', {});
-  const cap = await h.go(['test', 'save', h.file('t.json', orderTest(agent.id))]);
+  const cap = await saveApproved(h, h.file('t.json', orderTest(agent.id)));
   assert.equal(cap.last.error.code, 'SETUP_TEST_LIMIT_REACHED');
 });
 
@@ -405,7 +432,7 @@ test('report shows the exact text first and sends only on the approval of that t
   assert.equal(h.fake.reports.length, 1);
   const posted = h.fake.requests.find((q) => q.path === '/public/setup/reports').body;
   assert.equal(posted.details, 'Step 1\nStep 2');
-  assert.equal(posted.skillVersion, '0.1.0');
+  assert.equal(posted.skillVersion, '1.0.0');
 });
 
 test('a report with a credential is refused locally, names the field and never prints the value', async (t) => {
@@ -472,9 +499,9 @@ test('L3 flow: trace to draft to validate to save to replay with cost confirmati
   assert.equal(checked.last.valid, true);
   assert.equal(checked.last.tests[0].cost.class, 'classifier');
 
-  const needs = await h.go(['test', 'save', f]);
+  const needs = await h.go(['test', 'save', f, '--approve', await approvalFor(h, f)]);
   assert.equal(needs.last.error.code, 'TEST_COST_CONFIRMATION_REQUIRED');
-  const saved = await h.go(['test', 'save', f, '--confirm-cost', 'classifier']);
+  const saved = await h.go(['test', 'save', f, '--approve', await approvalFor(h, f), '--confirm-cost', 'classifier']);
   assert.equal(saved.last.saved, true);
   const testId = saved.last.tests[0].id;
 
@@ -521,7 +548,8 @@ test('a save lists every paid test that needs confirmation and stores none', asy
   const h = await setup(t);
   const agent = h.fake.addTrace('bot', {});
   const second = orderTest(agent.id, { name: 'Answer is brief', content: { passive_class: 'invariant', scenario: 'Answers briefly', assertions: { procedural: [], semantic: [{ type: 'quality_check', criteria: 'The reply is brief' }] } } });
-  const refused = await h.go(['test', 'save', h.file('two.json', [judged(agent.id), second])]);
+  const two = h.file('two.json', [judged(agent.id), second]);
+  const refused = await h.go(['test', 'save', two, '--approve', await approvalFor(h, two)]);
   assert.equal(refused.last.error.code, 'TEST_COST_CONFIRMATION_REQUIRED');
   assert.deepEqual(refused.last.error.details.tests.map((x) => x.index), [0, 1]);
   assert.equal(h.fake.tests.length, 0);
@@ -579,7 +607,9 @@ test('a stored criteria with line breaks round-trips through tests and test edit
   const shown = await h.go(['tests', '--agent', agent.id]);
   const content = shown.last.tests[0].untrustedContent.content;
   assert.equal(content.assertions.semantic[0].criteria, criteria);
-  const edit = await h.go(['test', 'edit', stored.id, h.file('e.json', { content }), '--version', '1', '--confirm-cost', 'ai_evaluations']);
+  const file = h.file('e.json', { content });
+  const dry = await h.go(['test', 'edit', stored.id, file, '--version', '1', '--agent', agent.id]);
+  const edit = await h.go(['test', 'edit', stored.id, file, '--version', '1', '--agent', agent.id, '--confirm-cost', 'ai_evaluations', '--approve', dry.last.approvalDigest]);
   assert.equal(edit.last.ok, true);
   assert.equal(h.fake.tests[0].content.assertions.semantic[0].criteria, criteria);
 });
@@ -603,4 +633,93 @@ test('tests --names lists names without content and a status-only edit never rep
   assert.match(r.last.tests[0].untrustedContent.label, /UNTRUSTED/);
   const off = await h.go(['test', 'disable', a.id, '--version', '1']);
   assert.equal(off.last.ok, true);
+});
+
+test('a save is refused when the file changed after the validation the user approved', async (t) => {
+  const h = await setup(t);
+  const agent = h.fake.addTrace('bot', {});
+  const one = h.file('one.json', judged(agent.id));
+  const digest = await approvalFor(h, one);
+  const more = [judged(agent.id), orderTest(agent.id, { name: 'Another' })];
+  h.file('one.json', more);
+  const added = await h.go(['test', 'save', one, '--approve', digest, '--confirm-cost', 'ai_evaluations']);
+  assert.equal(added.last.error.code, 'APPROVAL_MISMATCH');
+  const heavier = judged(agent.id);
+  heavier.content.assertions.semantic.push({ type: 'quality_check', criteria: 'A second judged check' });
+  h.file('one.json', heavier);
+  const costlier = await h.go(['test', 'save', one, '--approve', digest, '--confirm-cost', 'ai_evaluations']);
+  assert.equal(costlier.last.error.code, 'APPROVAL_MISMATCH');
+  assert.equal(h.fake.tests.length, 0);
+  assert.equal(h.fake.requests.filter((q) => q.method === 'POST' && q.path === '/public/setup/tests').length, 0);
+});
+
+test('a new test has version 0 and edit, enable and disable accept it', async (t) => {
+  const h = await setup(t);
+  const agent = h.fake.addTrace('bot', {});
+  const seeded = h.fake.addTest(agent.id, { version: 0 });
+  const off = await h.go(['test', 'disable', seeded.id, '--version', '0']);
+  assert.deepEqual([off.last.status, off.last.version], ['DISABLED', 1]);
+  assert.equal((await h.go(['test', 'disable', seeded.id, '--version', '-1'])).last.error.code, 'USAGE');
+  assert.equal((await h.go(['test', 'disable', seeded.id, '--version', ''])).last.error.code, 'USAGE');
+});
+
+test('a refused replay prints nothing replay-like and shows the numbers Mibo computed', async (t) => {
+  const h = await setup(t);
+  const agent = h.fake.addTrace('bot', {});
+  const conditional = h.fake.addTest(agent.id, { name: 'cond', content: { passive_class: 'conditional', scenario: 'asks about an order', assertions: { procedural: [{ target: 'response_contains', text: 'x' }], semantic: [] } } });
+  const r = await h.go(['replay', conditional.id, '--agent', agent.id]);
+  assert.equal(r.lines.length, 1);
+  assert.equal(r.last.error.code, 'REPLAY_COST_CONFIRMATION_REQUIRED');
+  assert.match(r.last.error.message, /1 AI evaluations/);
+  assert.match(r.last.error.message, /--confirm-evaluations 1/);
+  assert.equal(r.out.includes('replayId'), false);
+});
+
+test('a lost answer keeps the request ID so the replay can be repeated safely', async (t) => {
+  const h = await setup(t);
+  const agent = h.fake.addTrace('bot', {});
+  const free = h.fake.addTest(agent.id);
+  const lost = await h.go(['replay', free.id, '--agent', agent.id], { fetch: (url, init) => (String(url).endsWith('/public/setup/replays') ? Promise.reject(new TypeError('lost')) : fetch(url, init)) });
+  assert.equal(lost.last.error.code, 'NETWORK_ERROR');
+  assert.match(lost.last.error.details.retryWith, /^--request-id [0-9a-f-]{36}$/);
+});
+
+test('a report is scanned locally for each credential shape in every text field and nothing is sent', async (t) => {
+  const h = await setup(t);
+  const shapes = {
+    stripe: 'key sk_live_' + 'a1B2c3D4e5F6g7H8',
+    restricted: 'key rk_live_' + 'a1B2c3D4e5F6g7H8',
+    url: 'connect to postgres://admin:hunter22@example.com/app',
+    pat: 'token github_pat_' + 'A1b2C3d4E5f6G7h8I9j0K1l2',
+    google: `key AIza${'b'.repeat(35)}`,
+    basic: 'header Authorization: Basic ' + 'dXNlcjpwYXNzd29yZA==',
+    password: 'login with password: hunter2',
+    passwd: 'login passwd=abcd',
+  };
+  for (const [name, text] of Object.entries(shapes)) {
+    const summary = await h.go(['report', h.file('r.json', { summary: `${text} for the test`, skill: 'mibo' })]);
+    assert.equal(summary.last.error.code, 'REPORT_CONTAINS_SECRET', name);
+    const details = await h.go(['report', h.file('r.json', { summary: 'a long enough summary', details: text, skill: 'mibo' })]);
+    assert.equal(details.last.error.code, 'REPORT_CONTAINS_SECRET', name);
+  }
+  for (const field of ['errorCode', 'skillVersion']) {
+    const value = field === 'errorCode' ? `sk_live_${'a1B2c3D4e5F6g7H8'}` : `AIza${'b'.repeat(35)}`;
+    const r = await h.go(['report', h.file('r.json', { summary: 'a long enough summary', skill: 'mibo', [field]: value })]);
+    assert.ok(['REPORT_CONTAINS_SECRET', 'REPORT_INVALID'].includes(r.last.error.code), field);
+  }
+  const clean = await h.go(['report', h.file('r.json', { summary: 'validate says the password field is missing', skill: 'mibo' })]);
+  assert.equal(clean.last.status, 'awaiting-approval');
+  assert.equal(h.fake.requests.some((q) => q.path === '/public/setup/reports'), false);
+});
+
+test('a file outside the project directory is refused', async (t) => {
+  const h = await setup(t);
+  const agent = h.fake.addTrace('bot', {});
+  const outside = join(tmpdir(), `mibo-outside-${process.pid}.json`);
+  writeFileSync(outside, JSON.stringify(orderTest(agent.id)));
+  t.after(() => rmSync(outside, { force: true }));
+  for (const f of [outside, `../${outside.split('/').at(-1)}`, '../../../../../../../../../../..' + outside]) {
+    assert.equal((await h.go(['test', 'validate', f])).last.error.code, 'FILE_OUTSIDE_DIR');
+  }
+  assert.equal(h.fake.requests.some((q) => q.path === '/public/setup/tests/validate'), false);
 });

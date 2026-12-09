@@ -41,6 +41,6 @@ The user says the support bot must look up an order before it answers, and must 
    ```
 
 6. `test validate` returns `valid: true`, class `classifier` for the first and `free` for the second. The agent tells the user the first needs remaining AI-evaluation allowance and is not charged, and asks to save.
-7. After a yes, `test save .mibo/drafts/support.json --confirm-cost classifier` returns two test IDs. The flag reaches only the classifier test. The agent offers a replay on the stored trace through `mibo-results`.
+7. After a yes to the numbers, `test save .mibo/drafts/support.json --approve <approvalDigest> --confirm-cost classifier` returns two test IDs. The flag reaches only the classifier test. The agent offers a replay on the stored trace through `mibo-results`.
 
 The trace showed one call, but the user decided the rule: exactly once. The agent did not copy the trace's reply as the expected reply.

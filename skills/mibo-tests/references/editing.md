@@ -6,10 +6,11 @@
 
 ## Commands
 
-- `test edit <id> <file> --version <n>`. The file holds only the fields to change: `name`, `description`, `content`, `context`, `platformId`, `status`. The helper refuses `confirmedCostClass` in the file. Use `--confirm-cost`. A changed `content` replaces the whole content, so send the full content, not a patch of it.
+- `test edit <id> <file> --version <n> --agent <ID>`. The file holds only the fields to change: `name`, `description`, `content`, `context`, `platformId`, `status`. The helper refuses `confirmedCostClass` in the file. Use `--confirm-cost`. A changed `content` replaces the whole content, so send the full content, not a patch of it.
 - `test disable <id> --version <n>` stops the test from evaluating. Traces already evaluated keep their results.
-- `test enable <id> --version <n>` turns it on again. For a paid class add `--confirm-cost <class>`, after the user accepted it.
-- `--confirm-cost` is also needed for a plain rename of an active paid test.
+- `test enable <id> --version <n> --agent <ID>` turns it on again. `--agent` can be `--service` or `--workflow` too.
+- When the resulting test is active and paid, `edit` and `enable` send nothing on the first run. They validate the resulting test and print its `cost` and an `approvalDigest`. Show the user those numbers. After a yes, run the same command again with `--confirm-cost <class> --approve <approvalDigest>`. A plain rename of an active paid test works the same way. A changed edit or changed numbers give `APPROVAL_MISMATCH`.
+- Free results and `disable` need no approval. A new test has version 0, and `--version 0` is valid.
 
 ## Versions
 

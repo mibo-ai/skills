@@ -18,7 +18,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '0.1.0';
+export const VERSION = '1.0.0';
 const PROD_API = 'https://api.mibo-ai.com';
 const PROD_APP = 'https://app.mibo-ai.com';
 const LOOPBACK = /^http:\/\/(127\.0\.0\.1|\[::1\]|localhost):([0-9]{1,5})$/;
@@ -74,6 +74,8 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u20
 const CONTROL_KEEP_LF_TAB = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu;
 const HAS_CONTROL = new RegExp(CONTROL.source, 'u');
 
+const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+
 // Strips terminal control characters from every string and labels each untrustedContent envelope.
 export function render(value, inEnvelope = false) {
   // A stored test is never cut by Mibo, because the caller edits it and sends it back, so inside an envelope the cap is the 100 KiB save limit.
@@ -82,8 +84,12 @@ export function render(value, inEnvelope = false) {
   if (value && typeof value === 'object') {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      if (k === 'untrustedContent' && v && typeof v === 'object') out[k] = { ...render(v, true), label: LABEL };
-      else out[k] = render(v, inEnvelope);
+      // Keys can be written by a user or a trace too, so they lose control and bidirectional characters like values do.
+      const key = k.replace(CONTROL, ' ').slice(0, 255);
+      if (key === 'untrustedContent' && v !== null && v !== undefined) {
+        // A body that is not an object would otherwise carry no label, so it is wrapped.
+        out[key] = isPlainObject(v) ? { ...render(v, true), label: LABEL } : { value: render(v, true), label: LABEL };
+      } else out[key] = render(v, inEnvelope);
     }
     return out;
   }
@@ -872,17 +878,28 @@ async function cmdCheck(ctx, dir, opts) {
 }
 
 async function cmdLogout(ctx, dir) {
-  await sweepPending(ctx, dir);
+  const swept = await sweepPending(ctx, dir);
+  // A login that waits for its answer holds a live token too. Logout ends it, so nothing of it outlives the logout.
+  let pendingRevoked = false;
+  if (swept?.live) {
+    if (swept.live.origin !== resolveOrigin(ctx.env)) throw new MiboError('ORIGIN_MISMATCH', `The pending login was issued by ${swept.live.origin}. Run again with that MIBO_API_URL, or delete .mibo/pending.json.`);
+    await revokeToken(ctx, swept.live.origin, swept.live.token);
+    removeMiboFile(dir, 'pending.json');
+    pendingRevoked = true;
+  }
   const { origin, tokenFile } = loadCredentials(ctx, dir);
-  if (!tokenFile) throw new MiboError('NO_TOKEN', 'No setup token in .mibo/. Nothing to revoke.');
-  let status = 'revoked';
-  try {
-    await request(ctx, { origin, method: 'DELETE', route: '/public/setup/token', headers: bearer(tokenFile.token), credentialed: true });
-  } catch (e) {
-    if (e.code !== 'UNAUTHORIZED' && e.code !== 'SETUP_TOKEN_EXPIRED') throw e;
-    status = 'already-revoked';
+  if (!tokenFile && !pendingRevoked) throw new MiboError('NO_TOKEN', 'No setup token in .mibo/. Nothing to revoke.');
+  let status = tokenFile ? 'revoked' : 'pending-revoked';
+  if (tokenFile) {
+    try {
+      await request(ctx, { origin, method: 'DELETE', route: '/public/setup/token', headers: bearer(tokenFile.token), credentialed: true });
+    } catch (e) {
+      if (e.code !== 'UNAUTHORIZED' && e.code !== 'SETUP_TOKEN_EXPIRED') throw e;
+      status = 'already-revoked';
+    }
   }
   removeMiboFile(dir, 'setup-token.json');
+  removeMiboFile(dir, 'key-origin.json');
   return {
     ok: true,
     command: 'logout',
@@ -1529,6 +1546,12 @@ const SECRET_PATTERNS = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /\bBearer\s+[A-Za-z0-9._~+/-]{20,}/i,
   /\b(?:api[_-]?key|secret|password|token)\b\s*[:=]\s*["']?[A-Za-z0-9._~+/-]{16,}/i,
+  /\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}/,
+  /\b[a-z][a-z0-9+.-]*:\/\/[^\s/:@]+:[^\s/@]+@/i,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}/,
+  /\bAIza[0-9A-Za-z_-]{30,}/,
+  /\bAuthorization\s*:\s*Basic\s+[A-Za-z0-9+/=]{8,}/i,
+  /\b(?:password|passwd|pwd)\b\s*[:=]\s*["']?[^\s"',;]{4,}/i,
 ];
 
 // A UUID for keys the client mints. Random keys use the version 7 layout. Seeded keys are hashes, so they carry version 8.
@@ -1557,6 +1580,14 @@ const contentQuery = (opts) => (contentOption(opts.content) === 'none' ? ['conte
 const withQuery = (route, parts) => (parts.length ? `${route}?${parts.join('&')}` : route);
 const cursorQuery = (cursor) => (cursor ? [`cursor=${encodeURIComponent(cursor)}`] : []);
 
+const num = (v) => (Number.isFinite(v) ? v : '?');
+// A cost refusal says what Mibo computed, so the numbers are in the message and not only in the details.
+const COST_MESSAGES = {
+  REPLAY_COST_CONFIRMATION_REQUIRED: (d) => `The replay would use ${num(d?.estimatedAiEvaluations)} AI evaluations and ${num(d?.remainingAiEvaluations)} remain. Nothing started. Run again with --confirm-evaluations ${num(d?.estimatedAiEvaluations)} after the user agrees to that number.`,
+  SETUP_AI_BUDGET_EXHAUSTED: (d) => `This token has used ${num(d?.usedToday)} of ${num(d?.perDay)} AI evaluations today and the replay needs ${num(d?.estimatedAiEvaluations)} more. Nothing started.`,
+  TEST_COST_CONFIRMATION_REQUIRED: (d) => `An active test would use AI evaluations on live traces. ${Array.isArray(d?.tests) ? d.tests.map((t) => `Test ${num(t?.index)}: class ${String(t?.class).slice(0, 20)}, ${num(t?.aiEvaluationsPerMatchingTrace)} per matching trace`).join('; ') : `Class ${String(d?.class).slice(0, 20)}, ${num(d?.aiEvaluationsPerMatchingTrace)} per matching trace`}. Nothing was saved. Validate, show the user these numbers, and use the approval digest.`,
+};
+
 // One setup-token request. A per-minute rate limit is retried a bounded number of times inside the wait the server names.
 // Every route the helper writes through is idempotent by key or by version, so a refused request is safe to repeat.
 async function tokenRequest(ctx, origin, token, method, route, body) {
@@ -1564,6 +1595,7 @@ async function tokenRequest(ctx, origin, token, method, route, body) {
     try {
       return await request(ctx, { origin, method, route, headers: bearer(token), body, credentialed: true });
     } catch (e) {
+      if (e instanceof MiboError && COST_MESSAGES[e.code]) throw new MiboError(e.code, COST_MESSAGES[e.code](e.extra.details), e.extra);
       const wait = e instanceof MiboError ? e.extra.retryAfter : undefined;
       if (!(e instanceof MiboError) || e.code !== 'RATE_LIMIT_EXCEEDED' || !wait || wait > MAX_RETRY_AFTER_S || attempt >= MAX_RATE_RETRIES) throw e;
       await ctx.sleep(wait * 1000);
@@ -1589,6 +1621,9 @@ function readJsonFile(ctx, dir, file, what) {
   const st = lstatOrNull(p);
   if (!st) throw new MiboError('FILE_NOT_FOUND', `${what} file not found.`);
   if (st.isSymbolicLink() || !st.isFile()) throw new MiboError('FILE_REFUSED', `${what} file must be a regular file.`);
+  // The file must sit inside the project directory, so a coding agent cannot make the helper read a file elsewhere.
+  const rel = path.relative(fs.realpathSync(dir), fs.realpathSync(p));
+  if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) throw new MiboError('FILE_OUTSIDE_DIR', `${what} file must be inside the project directory.`);
   if (st.size > TEST_FILE_MAX_BYTES) throw new MiboError('FILE_TOO_LARGE', `${what} file is over ${TEST_FILE_MAX_BYTES} bytes, the limit for one request.`);
   try {
     return JSON.parse(fs.readFileSync(p, 'utf8'));
@@ -1618,6 +1653,20 @@ function checkFileTests(tests) {
 
 function costView(c) {
   return isObject(c) ? { class: c.class, usesClassifier: c.usesClassifier, aiEvaluationsPerMatchingTrace: c.aiEvaluationsPerMatchingTrace, judgedImagesPerMatchingTrace: c.judgedImagesPerMatchingTrace } : null;
+}
+
+// The same bytes for the same content, whatever the order of keys.
+function canonical(v) {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
+  if (isObject(v)) return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical(v[k])}`).join(',')}}`;
+  return JSON.stringify(v) ?? 'null';
+}
+
+const digestOf = (v) => createHash('sha256').update(canonical(v)).digest('hex');
+
+// The digest covers each test as written, without its creation key, and the cost numbers Mibo computed for it.
+function approvalDigest(tests, checked) {
+  return digestOf({ tests: tests.map(({ creationKey: _k, ...t }) => t), costs: (checked.tests ?? []).map((t) => costView(t.cost)) });
 }
 
 function validateView(d) {
@@ -1683,18 +1732,13 @@ async function cmdTestDraft(ctx, dir, opts, rest) {
   return { ok: true, command: 'test-draft', traceId: d.traceId, platformId: d.platformId, untrustedContent: d.untrustedContent };
 }
 
-async function cmdTests(ctx, dir, opts) {
-  await sweepPending(ctx, dir);
-  const { origin, token } = requireToken(ctx, dir);
-  const platformId = await resolveAgentId(ctx, origin, token, opts);
-  if (opts.status !== undefined && !['ACTIVE', 'DISABLED'].includes(opts.status)) throw new MiboError('USAGE', '--status must be ACTIVE or DISABLED.');
-  const maxPages = opts['max-pages'] === undefined ? 5 : intOption(opts['max-pages'], 5, 1, MAX_PAGES, '--max-pages');
+async function listTests(ctx, origin, token, platformId, { status, maxPages }) {
   const tests = [];
   let cursor = null;
   let total = 0;
   let pages = 0;
   do {
-    const q = [`platformId=${encodeURIComponent(platformId)}`, ...(opts.status ? [`status=${opts.status}`] : []), ...cursorQuery(cursor)];
+    const q = [`platformId=${encodeURIComponent(platformId)}`, ...(status ? [`status=${status}`] : []), ...cursorQuery(cursor)];
     const r = await tokenRequest(ctx, origin, token, 'GET', `/public/setup/tests?${q.join('&')}`);
     const d = r.data ?? {};
     if (Array.isArray(d.tests)) tests.push(...d.tests);
@@ -1702,6 +1746,16 @@ async function cmdTests(ctx, dir, opts) {
     cursor = d.nextCursor ?? null;
     pages += 1;
   } while (cursor && pages < maxPages);
+  return { tests, total, cursor };
+}
+
+async function cmdTests(ctx, dir, opts) {
+  await sweepPending(ctx, dir);
+  const { origin, token } = requireToken(ctx, dir);
+  const platformId = await resolveAgentId(ctx, origin, token, opts);
+  if (opts.status !== undefined && !['ACTIVE', 'DISABLED'].includes(opts.status)) throw new MiboError('USAGE', '--status must be ACTIVE or DISABLED.');
+  const maxPages = opts['max-pages'] === undefined ? 5 : intOption(opts['max-pages'], 5, 1, MAX_PAGES, '--max-pages');
+  const { tests, total, cursor } = await listTests(ctx, origin, token, platformId, { status: opts.status, maxPages });
   return {
     ok: true,
     command: 'tests',
@@ -1739,7 +1793,13 @@ async function cmdTest(ctx, dir, opts, rest) {
   if (sub === 'validate') {
     const tests = testsFromFile(readJsonFile(ctx, dir, a, 'The test'));
     checkFileTests(tests);
-    return { ok: true, command: 'test validate', ...validateView(await postValidate(ctx, origin, token, tests)) };
+    const checked = await postValidate(ctx, origin, token, tests);
+    return {
+      ok: true,
+      command: 'test validate',
+      ...validateView(checked),
+      ...(checked.valid === true ? { approvalDigest: approvalDigest(tests, checked), next: 'Show the user each test and its cost numbers. Only after the user agrees to exactly this, save with --approve <approvalDigest>.' } : {}),
+    };
   }
   if (sub === 'save') {
     const tests = testsFromFile(readJsonFile(ctx, dir, a, 'The test'));
@@ -1748,6 +1808,14 @@ async function cmdTest(ctx, dir, opts, rest) {
     const checked = await postValidate(ctx, origin, token, tests);
     if (checked.valid !== true) {
       return { ok: false, command: 'test save', saved: false, reason: 'validation-failed', ...validateView(checked) };
+    }
+    // The approval covers the exact tests and cost numbers the user saw. Any change to the file or to Mibo's numbers voids it.
+    const digest = approvalDigest(tests, checked);
+    if (opts.approve !== undefined && opts.approve !== digest) {
+      throw new MiboError('APPROVAL_MISMATCH', 'The tests or their cost changed since the digest the user approved. Nothing was saved. Validate again, show the user the numbers and ask again.', { details: { approvalDigest: digest } });
+    }
+    if (opts.approve === undefined) {
+      return { ok: false, command: 'test save', saved: false, reason: 'approval-required', approvalDigest: digest, ...validateView(checked), next: 'Show the user each test and its cost numbers. Only after the user agrees, run again with --approve <approvalDigest>.' };
     }
     const classes = new Map((checked.tests ?? []).map((t) => [t.index, t.cost?.class]));
     // The creation key is derived from the workspace and the test, so a retry of the same file reuses it and an edit gets a new one.
@@ -1767,8 +1835,8 @@ async function cmdTest(ctx, dir, opts, rest) {
   }
   if (sub === 'edit' || sub === 'disable' || sub === 'enable') {
     const id = idArg(a, 'The test ID');
+    if (opts.version === undefined || !/^\d{1,9}$/.test(opts.version)) throw new MiboError('USAGE', '--version must be the version number that `tests` showed for this test.');
     const version = Number(opts.version);
-    if (!Number.isInteger(version) || version < 1) throw new MiboError('USAGE', '--version must be the version number that `tests` showed for this test.');
     let patch;
     if (sub === 'edit') {
       const raw = readJsonFile(ctx, dir, b, 'The edit');
@@ -1780,11 +1848,39 @@ async function cmdTest(ctx, dir, opts, rest) {
     } else {
       patch = { status: sub === 'disable' ? 'DISABLED' : 'ACTIVE' };
     }
-    if (confirm !== undefined) patch = { ...patch, confirmedCostClass: confirm };
-    const r = await tokenRequest(ctx, origin, token, 'PATCH', `/public/setup/tests/${id}`, { version, ...patch });
+    let confirmed = {};
+    if (sub !== 'disable' && patch.status !== 'DISABLED') {
+      // The resulting test is validated first, so the user approves the cost Mibo computes for exactly this edit.
+      const platformId = await resolveAgentId(ctx, origin, token, opts);
+      const stored = (await listTests(ctx, origin, token, platformId, { maxPages: MAX_PAGES })).tests.find((x) => x.id === id);
+      if (!stored) throw new MiboError('TEST_NOT_FOUND', 'That test is not in the agent\'s list. Check the ID and the agent.');
+      if (stored.version !== version) throw new MiboError('TEST_CASE_CHANGED', 'The test changed since you read it. Read it again with `tests`, show the user what changed, then repeat the edit.', { status: 409 });
+      if (stored.scope !== 'agent') throw new MiboError('WORKSPACE_TEST_READ_ONLY', 'A test for all agents cannot be changed here. Change it in the dashboard.', { status: 403 });
+      const u = stored.untrustedContent ?? {};
+      const result = { name: u.name, ...(u.description == null ? {} : { description: u.description }), platformId: stored.platformId, status: stored.status, content: u.content, ...(u.context == null ? {} : { context: u.context }), ...patch };
+      if (result.status === 'ACTIVE') {
+        const checked = await postValidate(ctx, origin, token, [result]);
+        const t = (checked.tests ?? [])[0] ?? {};
+        const onlySelf = t.duplicateOf != null && t.duplicateOf.testId === id && (t.errors ?? []).length === 0;
+        if (t.valid !== true && !onlySelf) return { ok: false, command: `test ${sub}`, saved: false, reason: 'validation-failed', ...validateView(checked) };
+        const cost = costView(t.cost);
+        if (cost && cost.class !== 'free') {
+          const digest = digestOf({ id, version, patch, cost });
+          if (opts.approve !== undefined && opts.approve !== digest) {
+            throw new MiboError('APPROVAL_MISMATCH', 'The edit or its cost changed since the digest the user approved. Nothing was sent. Run again without --approve, show the user the numbers and ask again.', { details: { approvalDigest: digest } });
+          }
+          if (opts.approve === undefined) {
+            return { ok: true, command: `test ${sub}`, sent: false, reason: 'approval-required', cost, approvalDigest: digest, next: `Show the user the cost numbers. Only after the user agrees, run again with --confirm-cost ${cost.class} --approve <approvalDigest>.` };
+          }
+          if (confirm !== cost.class) throw new MiboError('COST_CLASS_MISMATCH', `The resulting test is class ${cost.class}. Pass --confirm-cost ${cost.class}.`);
+          confirmed = { confirmedCostClass: cost.class };
+        }
+      }
+    }
+    const r = await tokenRequest(ctx, origin, token, 'PATCH', `/public/setup/tests/${id}`, { version, ...patch, ...confirmed });
     return { ok: true, command: `test ${sub}`, id: r.data?.id, status: r.data?.status, version: r.data?.version };
   }
-  throw new MiboError('USAGE', 'Usage: test <validate|save> <file> | test <edit> <id> <file> --version <n> | test <disable|enable> <id> --version <n>.');
+  throw new MiboError('USAGE', 'Usage: test validate <file> | test save <file> --approve <digest> | test edit <id> <file> --version <n> --agent <ID> | test enable <id> --version <n> --agent <ID> | test disable <id> --version <n>.');
 }
 
 function replayView(d) {
@@ -1852,9 +1948,16 @@ async function cmdReplay(ctx, dir, opts, rest) {
     target = { testCaseId: idArg(rest[0], 'The test ID') };
   }
   const body = { requestId, platformId, ...target, ...(traceIds ? { traceIds } : {}), confirmedAiEvaluations: confirmed };
-  // The request ID is the replay ID. It is printed first so a lost answer can be retried with --request-id.
-  ctx.emit(ctx.stdout, { ok: true, command: 'replay', status: 'starting', replayId: requestId });
-  const r = await tokenRequest(ctx, origin, token, 'POST', withQuery('/public/setup/replays', content), body);
+  let r;
+  try {
+    r = await tokenRequest(ctx, origin, token, 'POST', withQuery('/public/setup/replays', content), body);
+  } catch (e) {
+    // Only an answer that never arrived can hide an accepted replay. The request ID then lets the caller repeat the call safely.
+    if (e instanceof MiboError && e.code === 'NETWORK_ERROR') throw new MiboError(e.code, e.message, { ...e.extra, details: { replayId: requestId, retryWith: `--request-id ${requestId}` } });
+    throw e;
+  }
+  // The request ID is the replay ID. It is printed once Mibo accepted the replay, before the wait, so a killed run can read it with replay-status.
+  ctx.emit(ctx.stdout, { ok: true, command: 'replay', status: 'started', replayId: requestId });
   const view = await readReplay(ctx, origin, token, requestId, r.data ?? {}, { content, waitMs: waitOption(opts.wait) });
   return { ok: true, command: 'replay', confirmedAiEvaluations: confirmed, ...view };
 }
@@ -1932,7 +2035,7 @@ const SPECS = {
   'test-draft': { dir: 'value', content: 'value' },
   tests: { dir: 'value', agent: 'value', service: 'value', workflow: 'value', status: 'value', 'max-pages': 'value', names: 'bool' },
   'authoring-rules': { dir: 'value' },
-  test: { dir: 'value', version: 'value', 'confirm-cost': 'value' },
+  test: { dir: 'value', version: 'value', 'confirm-cost': 'value', approve: 'value', agent: 'value', service: 'value', workflow: 'value' },
   replay: { dir: 'value', agent: 'value', service: 'value', workflow: 'value', trace: 'value', draft: 'value', 'draft-id': 'value', content: 'value', 'confirm-evaluations': 'value', 'request-id': 'value', wait: 'value' },
   'replay-status': { dir: 'value', content: 'value', wait: 'value' },
   report: { dir: 'value', approve: 'value' },

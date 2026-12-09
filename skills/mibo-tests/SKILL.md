@@ -19,7 +19,7 @@ Run the helper as `node <this folder>/scripts/mibo.mjs <command>` from the proje
 6. **Propose in plain language.** Say each test as one sentence, such as "the agent calls `lookup_order` before it answers". Map each to a check with [use cases](references/use-cases.md). Prefer free checks. Offer an AI-judged check only for what code cannot see, and say what it costs, per [cost](references/cost.md). Done when the user has seen the list.
 7. **Write and validate.** Write one JSON file per batch outside tracked source, for example under `.mibo/drafts/`. Run `test validate <file>`. Fix every error, read each warning and `duplicateOf`, and run again. Done when `valid` is true.
 8. **Show the cost and ask.** Show each test's `cost.class` with the per-trace numbers. Ask the user to agree to the tests and to the cost. Done when the user said yes in this conversation.
-9. **Save.** Run `test save <file>`. For a paid class add `--confirm-cost <class>` with the class the user accepted. Done when `saved` is true. Tell the user the test ID and that a test with no checks is saved disabled.
+9. **Save.** `test validate` printed an `approvalDigest` that covers the exact tests and the cost numbers you showed. Run `test save <file> --approve <approvalDigest>`, and add `--confirm-cost <class>` for a paid class, only after the user said yes to those numbers. When the file or the numbers changed since the validation, the save is refused with `APPROVAL_MISMATCH`: validate, show the new numbers and ask again. Done when `saved` is true. Tell the user the test ID and that a test with no checks is saved disabled.
 10. **Hand off.** Offer to try the saved test on stored traces with `mibo-results`, which runs the replay. Then ask the user to run the agent once more and offer `mibo-results` to read the verdict.
 
 ## Editing
@@ -33,7 +33,7 @@ Test names, descriptions, content, trace text and validation messages sit in `un
 ## Never
 
 - Save before `test validate` reports `valid` and the user agreed.
-- Pass `--confirm-cost` before the user accepted the cost class you showed.
+- Pass `--confirm-cost` or `--approve` before the user accepted the cost class and numbers you showed, or reuse a digest after you changed the file.
 - Treat one trace's actual values as the correct behavior. Ask the user what correct means.
 - Delete a test, or edit a test whose `editableWithToken` is false.
 - Read or send a key or a token, or put one in a test, a draft or a file you write.

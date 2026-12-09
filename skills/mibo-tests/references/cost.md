@@ -18,6 +18,8 @@
 
 - A test saved or enabled as `ACTIVE` in a paid class is refused with `TEST_COST_CONFIRMATION_REQUIRED` unless the request names that exact class. Pass `--confirm-cost <class>` after the user accepted that class.
 - The flag only reaches tests whose validated class equals it, so one flag does not confirm a different class in the same batch. A batch with two different paid classes needs one save per class.
+- `test validate` prints an `approvalDigest`. It is a SHA-256 over the exact tests and the cost numbers Mibo computed. Show the user each paid test with `aiEvaluationsPerMatchingTrace` and `judgedImagesPerMatchingTrace`, get a yes for exactly that, and then run `test save <file> --approve <approvalDigest>`. The helper validates again at save time and refuses with `APPROVAL_MISMATCH` when the file or a number differs from what was approved. Nothing is sent in that case.
+- `--confirm-cost` still names the class. The digest binds the numbers and the class binds the request, so give both.
 - A disabled test needs no confirmation. Enabling it later does.
 - When the refusal lists a class you did not show, stop and show it.
 
