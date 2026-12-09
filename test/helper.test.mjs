@@ -670,6 +670,23 @@ test('logout revokes the token, removes the file and leaves the key', async (t) 
   assert.equal((await h.go(['logout'])).last.error.code, 'NO_TOKEN');
 });
 
+test('logout also ends a login that waits for its answer and removes key-origin.json', async (t) => {
+  const h = await setup(t);
+  h.fake.auto = { afterPolls: 1, outcome: 'approved' };
+  await login(h);
+  assert.equal(existsSync(h.p('.mibo', 'pending.json')), true);
+  const r = await h.go(['logout']);
+  assert.equal(r.last.status, 'pending-revoked');
+  assert.equal(existsSync(h.p('.mibo', 'pending.json')), false);
+  assert.ok([...h.fake.tokens.values()].every((x) => x.revoked));
+  const h2 = await setup(t);
+  h2.fake.auto = { afterPolls: 1, outcome: 'approved' };
+  await connect(h2);
+  assert.equal(existsSync(h2.p('.mibo', 'key-origin.json')), true);
+  await h2.go(['logout']);
+  assert.equal(existsSync(h2.p('.mibo', 'key-origin.json')), false);
+});
+
 test('logout treats 401 as already revoked', async (t) => {
   const h = await setup(t);
   h.fake.auto = { afterPolls: 1, outcome: 'approved' };
@@ -1008,4 +1025,13 @@ test('render keeps a stored test whole inside an envelope and cuts plain text', 
   const out = render({ note: long, untrustedContent: { content: { scenario: long } } });
   assert.equal(out.note.length, 4000);
   assert.equal(out.untrustedContent.content.scenario.length, 9000);
+});
+
+test('render cleans object keys and labels an untrustedContent body that is not an object', () => {
+  const out = render({ untrustedContent: { 'na\u202eme\n': 'x' }, other: { untrustedContent: 'plain text' }, list: { untrustedContent: ['a'] }, none: { untrustedContent: null } });
+  assert.deepEqual(Object.keys(out.untrustedContent), ['na me ', 'label']);
+  assert.equal(out.other.untrustedContent.value, 'plain text');
+  assert.match(out.other.untrustedContent.label, /UNTRUSTED/);
+  assert.deepEqual(out.list.untrustedContent.value, ['a']);
+  assert.equal(out.none.untrustedContent, null);
 });

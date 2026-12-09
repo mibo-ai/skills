@@ -29,6 +29,7 @@ Run `confirm yes` or `confirm no` only after the user answers in this conversati
 - `confirm no` revokes the setup token and deletes `pending.json`. When a key was issued, it stays active until the user revokes it in Settings, API keys. Pass that on from `keyNote`.
 - `confirm` with no answer, and `doctor`, show a live pending login's workspace and masked email again as labeled data. A live login is written to nothing.
 - A pending file older than 10 minutes is stale. Every helper command, `doctor` and `confirm` with no answer included, revokes its token and deletes the file. `doctor` reports `revoked-stale` and `confirm` reports `PENDING_EXPIRED`. When a key was issued, the message names its mask so the user can revoke it. Then run `login` again.
+- The sweep is lazy. Nothing runs in the background, so the token of an unconfirmed login stays live until the next helper command or until the user answers. `logout` ends a waiting login too: it revokes its token and deletes `pending.json` and `key-origin.json`.
 
 ## Key outcomes
 
