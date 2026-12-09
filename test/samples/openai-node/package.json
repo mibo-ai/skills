@@ -1,0 +1,2 @@
+{ "name": "sample-openai-node", "private": true, "type": "module", "version": "0.0.0",
+  "dependencies": { "openai": "5.23.2" } }
