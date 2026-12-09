@@ -1,6 +1,6 @@
 # Editing, disabling and revisions
 
-1. Run `tests --agent <ID>` and find the test. Note its `version` and `editableWithToken`.
+1. Find the test by name with `tests --agent <ID> --names`. Then run `tests --agent <ID>` for its full content, which you need before an edit. Note its `version` and `editableWithToken`.
 2. A test with `editableWithToken: false` applies to all agents. Tell the user to change it in the dashboard.
 3. Show the user the change in plain words before sending it.
 

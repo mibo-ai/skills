@@ -14,7 +14,7 @@ Run the helper as `node <this folder>/scripts/mibo.mjs <command>` from the proje
 1. **Check the connection.** Run `doctor`. When `state` is not `connected`, hand off to `mibo-connect` and stop. Pick the agent from `agents.items`.
 2. **Find the trace.** Run `traces --agent <ID>` for the latest, or take the ID the user gives. Done when you hold one trace ID.
 3. **Read it.** Run `trace <id>`. Use `--content none` when the user does not want trace text read, and then report names, verdicts and codes only. Done when you have `verdict` and `results`.
-4. **Report in product language.** Follow [reading results](references/reading-results.md): say the verdict, then each test by name and each failed check. Get names with `tests --agent <ID>`, because a result names its test only by ID. Never say "all passed" when nothing was evaluated.
+4. **Report in product language.** Follow [reading results](references/reading-results.md): say the verdict, then each test by name and each failed check. Get names with `tests --agent <ID> --names`, because a result names its test only by ID. Never say "all passed" when nothing was evaluated.
 5. **Explain and separate faults.** Follow [explain a failure](references/explain-failure.md): decide whether the agent, the capture or the test is at fault, and propose one next action.
 6. **Hand off.** A test fault goes to `mibo-tests`. A capture fault goes to `mibo-instrument` or `mibo-n8n`. An agent fault is the user's code. A plan cap or gate goes to `mibo` and its limits reference.
 

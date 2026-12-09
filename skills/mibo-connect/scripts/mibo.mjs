@@ -1726,7 +1726,8 @@ async function cmdTests(ctx, dir, opts) {
     platformId,
     total,
     more: Boolean(cursor),
-    tests: tests.map((t) => ({
+    // --names is for browsing: it drops the content and context, which can be most of a large listing.
+    tests: opts.names ? tests.map((t) => ({ id: t.id, platformId: t.platformId, status: t.status, scope: t.scope, version: t.version, untrustedContent: { notice: t.untrustedContent?.notice, truncated: t.untrustedContent?.truncated, name: t.untrustedContent?.name } })) : tests.map((t) => ({
       id: t.id,
       platformId: t.platformId,
       status: t.status,
@@ -1902,7 +1903,7 @@ function reportBody(ctx, raw, secrets) {
   if (typeof skillVersion !== 'string' || !/^[A-Za-z0-9.-]{1,32}$/.test(skillVersion)) fail('skillVersion must be at most 32 letters, digits, dots and hyphens.');
   if (errorCode !== undefined && (typeof errorCode !== 'string' || !/^[A-Za-z0-9_]{1,64}$/.test(errorCode))) fail('errorCode must be at most 64 letters, digits and underscores.');
   if (requestId !== undefined && (typeof requestId !== 'string' || !UUID_RE.test(requestId))) fail('requestId must be the UUID that a Mibo error reported.');
-  for (const [field, text] of [['summary', summary], ['details', details]]) {
+  for (const [field, text] of [['summary', summary], ['details', details], ['errorCode', errorCode], ['skillVersion', skillVersion]]) {
     if (typeof text !== 'string') continue;
     if ([...secrets].some((s) => text.includes(s)) || SECRET_PATTERNS.some((re) => new RegExp(re.source, re.flags.replace('g', '')).test(text))) {
       throw new MiboError('REPORT_CONTAINS_SECRET', `The ${field} looks like it holds a credential. Remove it and run again. Nothing was sent.`, { details: { field } });
@@ -1947,7 +1948,7 @@ const SPECS = {
   n8n: { dir: 'value', 'n8n-url': 'value', 'confirm-host': 'value', after: 'value', plan: 'value', 'node-n8n-url': 'value', backup: 'value', force: 'bool', 'delete-credential': 'bool' },
   trace: { dir: 'value', content: 'value', 'max-pages': 'value' },
   'test-draft': { dir: 'value', content: 'value' },
-  tests: { dir: 'value', agent: 'value', service: 'value', workflow: 'value', status: 'value', 'max-pages': 'value' },
+  tests: { dir: 'value', agent: 'value', service: 'value', workflow: 'value', status: 'value', 'max-pages': 'value', names: 'bool' },
   'authoring-rules': { dir: 'value' },
   test: { dir: 'value', version: 'value', 'confirm-cost': 'value' },
   replay: { dir: 'value', agent: 'value', service: 'value', workflow: 'value', trace: 'value', draft: 'value', 'draft-id': 'value', content: 'value', 'confirm-evaluations': 'value', 'request-id': 'value', wait: 'value' },

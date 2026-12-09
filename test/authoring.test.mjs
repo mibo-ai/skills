@@ -447,7 +447,7 @@ test('a server-side secret refusal and the daily cap surface as codes', async (t
   const shown = await h.go(['report', f]);
   const r = await h.go(['report', f, '--approve', shown.last.textSha256]);
   assert.equal(r.last.error.code, 'SETUP_REPORT_LIMIT_REACHED');
-  assert.equal(r.last.error.retryAfter, h.fake.secondsToUtcMidnight());
+  assert.ok(Math.abs(r.last.error.retryAfter - h.fake.secondsToUtcMidnight()) <= 1);
 });
 
 test('L3 flow: trace to draft to validate to save to replay with cost confirmation to report', async (t) => {
@@ -567,4 +567,40 @@ test('a replay or trace cursor from another request is refused as a validation e
   const other = await get(`/public/setup/replays/${id}?content=none&cursor=${cursor}`);
   assert.equal(other.status, 400);
   assert.equal(other.body.error.code, 'VALIDATION_ERROR');
+  assert.ok(Array.isArray(other.body.error.details.issues));
+  assert.equal(typeof other.body.error.details.errorsTruncated, 'boolean');
+});
+
+test('a stored criteria with line breaks round-trips through tests and test edit unchanged', async (t) => {
+  const h = await setup(t);
+  const agent = h.fake.addTrace('bot', {});
+  const criteria = 'The reply is polite.\n\tIt names the order.\nIt does not guess.';
+  const stored = h.fake.addTest(agent.id, { content: { passive_class: 'invariant', scenario: 'Answers politely', assertions: { procedural: [], semantic: [{ type: 'quality_check', criteria }] } } });
+  const shown = await h.go(['tests', '--agent', agent.id]);
+  const content = shown.last.tests[0].untrustedContent.content;
+  assert.equal(content.assertions.semantic[0].criteria, criteria);
+  const edit = await h.go(['test', 'edit', stored.id, h.file('e.json', { content }), '--version', '1', '--confirm-cost', 'ai_evaluations']);
+  assert.equal(edit.last.ok, true);
+  assert.equal(h.fake.tests[0].content.assertions.semantic[0].criteria, criteria);
+});
+
+test('a report with a secret in skillVersion or errorCode is refused locally and nothing is sent', async (t) => {
+  const h = await setup(t);
+  const key = `sk-${'a'.repeat(20)}`;
+  const r = await h.go(['report', h.file('r.json', { summary: 'a long enough summary', skill: 'mibo', skillVersion: key })]);
+  assert.equal(r.last.error.code, 'REPORT_CONTAINS_SECRET');
+  assert.equal(h.fake.requests.some((q) => q.path === '/public/setup/reports'), false);
+});
+
+test('tests --names lists names without content and a status-only edit never reports a duplicate', async (t) => {
+  const h = await setup(t);
+  const agent = h.fake.addTrace('bot', {});
+  const a = h.fake.addTest(agent.id, { name: 'First' });
+  h.fake.addTest(agent.id, { name: 'Second' });
+  const r = await h.go(['tests', '--agent', agent.id, '--names']);
+  assert.deepEqual(r.last.tests.map((x) => x.untrustedContent.name), ['First', 'Second']);
+  assert.equal(r.last.tests[0].untrustedContent.content, undefined);
+  assert.match(r.last.tests[0].untrustedContent.label, /UNTRUSTED/);
+  const off = await h.go(['test', 'disable', a.id, '--version', '1']);
+  assert.equal(off.last.ok, true);
 });

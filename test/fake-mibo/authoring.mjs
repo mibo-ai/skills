@@ -270,7 +270,8 @@ export function installAuthoring(fake, { envelope, failure, paginate }) {
         if (errs.length) return bad({ issues: errs, errorsTruncated: false });
       }
       if (next.status === 'ACTIVE' && checkCount(next.content) === 0) return { status: 409, body: failure('TEST_CASE_NO_CHECKS') };
-      const dupe = fake.tests.find((s) => s.id !== t.id && s.platformId === next.platformId && sha({ p: s.platformId, c: s.content }) === sha({ p: next.platformId, c: next.content }));
+      // Only a change to the definition or the agent can make a test identical to another.
+      const dupe = !('content' in body || 'platformId' in body) ? null : fake.tests.find((s) => s.id !== t.id && s.platformId === next.platformId && sha({ p: s.platformId, c: s.content }) === sha({ p: next.platformId, c: next.content }));
       if (dupe) return { status: 409, body: { ...failure('DUPLICATE_TEST'), error: { code: 'DUPLICATE_TEST', message: 'x', details: { testId: dupe.id } } } };
       const cost = costOf(next.content);
       if (next.status === 'ACTIVE' && cost.class !== 'free' && body.confirmedCostClass !== cost.class) {
@@ -300,6 +301,7 @@ export function installAuthoring(fake, { envelope, failure, paginate }) {
 
   // A cursor page over `items` without an agent-style limit parameter.
   function paginateRaw(url, items, size) {
+    if (url.searchParams.has('offset')) return null;
     const offset = fake.readCursor(url);
     if (offset === null) return null;
     return { first: offset === 0, items: items.slice(offset, offset + size), nextCursor: offset + size < items.length ? fake.cursorFor(url, offset + size) : null };
