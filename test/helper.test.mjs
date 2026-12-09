@@ -1030,6 +1030,7 @@ test('render keeps line feeds and tabs inside an envelope and flattens them outs
   const out = render({ note: 'a\nb', untrustedContent: { criteria: 'one\n\ttwo\u200bthree\u0007' } });
   assert.equal(out.note, 'a b');
   assert.equal(out.untrustedContent.criteria, 'one\n\ttwo three ');
+  assert.equal(render({ untrustedContent: { c: 'a\r\nb\rc' } }).untrustedContent.c, 'a\r\nb\rc');
 });
 
 test('render keeps a stored test whole inside an envelope and cuts plain text', () => {

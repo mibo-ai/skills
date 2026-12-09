@@ -65,8 +65,8 @@ function appOrigin(env, origin) {
 // ---------- output ----------
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu;
-// Inside an envelope a line feed and a tab survive, because a stored test is edited and sent back whole. JSON escapes both on output.
-const CONTROL_KEEP_LF_TAB = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu;
+// Inside an envelope a line feed, a carriage return and a tab survive, because a stored test is edited and sent back whole. JSON escapes both on output.
+const CONTROL_KEEP_LF_TAB = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu;
 const HAS_CONTROL = new RegExp(CONTROL.source, 'u');
 
 const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
