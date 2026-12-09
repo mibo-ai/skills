@@ -620,6 +620,9 @@ test('a report with a secret in skillVersion or errorCode is refused locally and
   const key = `sk-${'a'.repeat(20)}`;
   const r = await h.go(['report', h.file('r.json', { summary: 'a long enough summary', skill: 'mibo', skillVersion: key })]);
   assert.equal(r.last.error.code, 'REPORT_CONTAINS_SECRET');
+  const code = await h.go(['report', h.file('r2.json', { summary: 'a long enough summary', skill: 'mibo', errorCode: `sk_live_${'a1B2c3D4e5F6g7H8'}` })]);
+  assert.equal(code.last.error.code, 'REPORT_CONTAINS_SECRET');
+  assert.deepEqual(code.last.error.details, { field: 'errorCode' });
   assert.equal(h.fake.requests.some((q) => q.path === '/public/setup/reports'), false);
 });
 
