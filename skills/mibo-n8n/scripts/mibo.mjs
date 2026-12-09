@@ -16,7 +16,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '0.1.0';
+export const VERSION = '1.0.0';
 const PROD_API = 'https://api.mibo-ai.com';
 const PROD_APP = 'https://app.mibo-ai.com';
 const LOOPBACK = /^http:\/\/(127\.0\.0\.1|\[::1\]|localhost):([0-9]{1,5})$/;
@@ -72,6 +72,8 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u20
 const CONTROL_KEEP_LF_TAB = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu;
 const HAS_CONTROL = new RegExp(CONTROL.source, 'u');
 
+const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+
 // Strips terminal control characters from every string and labels each untrustedContent envelope.
 export function render(value, inEnvelope = false) {
   // A stored test is never cut by Mibo, because the caller edits it and sends it back, so inside an envelope the cap is the 100 KiB save limit.
@@ -80,8 +82,12 @@ export function render(value, inEnvelope = false) {
   if (value && typeof value === 'object') {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      if (k === 'untrustedContent' && v && typeof v === 'object') out[k] = { ...render(v, true), label: LABEL };
-      else out[k] = render(v, inEnvelope);
+      // Keys can be written by a user or a trace too, so they lose control and bidirectional characters like values do.
+      const key = k.replace(CONTROL, ' ').slice(0, 255);
+      if (key === 'untrustedContent' && v !== null && v !== undefined) {
+        // A body that is not an object would otherwise carry no label, so it is wrapped.
+        out[key] = isPlainObject(v) ? { ...render(v, true), label: LABEL } : { value: render(v, true), label: LABEL };
+      } else out[key] = render(v, inEnvelope);
     }
     return out;
   }
@@ -870,17 +876,29 @@ async function cmdCheck(ctx, dir, opts) {
 }
 
 async function cmdLogout(ctx, dir) {
-  await sweepPending(ctx, dir);
+  const swept = await sweepPending(ctx, dir);
+  // A login that waits for its answer holds a live token too. Logout ends it, so nothing of it outlives the logout.
+  let pendingRevoked = false;
+  if (swept?.live) {
+    if (swept.live.origin !== resolveOrigin(ctx.env)) throw new MiboError('ORIGIN_MISMATCH', `The pending login was issued by ${swept.live.origin}. Run again with that MIBO_API_URL, or delete .mibo/pending.json.`);
+    await revokeToken(ctx, swept.live.origin, swept.live.token);
+    removeMiboFile(dir, 'pending.json');
+    pendingRevoked = true;
+  }
   const { origin, tokenFile } = loadCredentials(ctx, dir);
-  if (!tokenFile) throw new MiboError('NO_TOKEN', 'No setup token in .mibo/. Nothing to revoke.');
-  let status = 'revoked';
-  try {
-    await request(ctx, { origin, method: 'DELETE', route: '/public/setup/token', headers: bearer(tokenFile.token), credentialed: true });
-  } catch (e) {
-    if (e.code !== 'UNAUTHORIZED' && e.code !== 'SETUP_TOKEN_EXPIRED') throw e;
-    status = 'already-revoked';
+  if (!tokenFile && !pendingRevoked) throw new MiboError('NO_TOKEN', 'No setup token in .mibo/. Nothing to revoke.');
+  let status = tokenFile ? 'revoked' : 'pending-revoked';
+  if (tokenFile) {
+    try {
+      await request(ctx, { origin, method: 'DELETE', route: '/public/setup/token', headers: bearer(tokenFile.token), credentialed: true });
+    } catch (e) {
+      if (e.code !== 'UNAUTHORIZED' && e.code !== 'SETUP_TOKEN_EXPIRED') throw e;
+      status = 'already-revoked';
+    }
   }
   removeMiboFile(dir, 'setup-token.json');
+  // The key stays in .env, and an unrecorded key counts as production-issued, so its origin record stays while the key does.
+  if (!readEnvKey(dir)) removeMiboFile(dir, 'key-origin.json');
   return {
     ok: true,
     command: 'logout',
