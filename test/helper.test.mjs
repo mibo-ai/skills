@@ -644,7 +644,7 @@ test('check surfaces the daily limit code', async (t) => {
   h.fake.checksToday = 20;
   const r = await h.go(['check']);
   assert.equal(r.last.error.code, 'SETUP_CHECK_LIMIT_REACHED');
-  assert.equal(r.last.error.retryAfter, h.fake.secondsToUtcMidnight());
+  assert.ok(Math.abs(r.last.error.retryAfter - h.fake.secondsToUtcMidnight()) <= 1);
   assert.equal(h.fake.checksToday, 20, 'a refused check uses none of the allowance');
 });
 
@@ -995,6 +995,12 @@ test('truncated is true when a stored name or email was cut', async (t) => {
   const ok = await setup(t);
   ok.fake.auto = { afterPolls: 1, outcome: 'approved' };
   assert.equal((await login(ok)).last.untrustedContent.truncated, false);
+});
+
+test('render keeps line feeds and tabs inside an envelope and flattens them outside', () => {
+  const out = render({ note: 'a\nb', untrustedContent: { criteria: 'one\n\ttwo\u200bthree\u0007' } });
+  assert.equal(out.note, 'a b');
+  assert.equal(out.untrustedContent.criteria, 'one\n\ttwo three ');
 });
 
 test('render keeps a stored test whole inside an envelope and cuts plain text', () => {

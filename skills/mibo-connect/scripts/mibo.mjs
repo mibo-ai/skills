@@ -65,12 +65,14 @@ function appOrigin(env, origin) {
 // ---------- output ----------
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu;
+// Inside an envelope a line feed and a tab survive, because a stored test is edited and sent back whole. JSON escapes both on output.
+const CONTROL_KEEP_LF_TAB = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu;
 const HAS_CONTROL = new RegExp(CONTROL.source, 'u');
 
 // Strips terminal control characters from every string and labels each untrustedContent envelope.
 export function render(value, inEnvelope = false) {
   // A stored test is never cut by Mibo, because the caller edits it and sends it back, so inside an envelope the cap is the 100 KiB save limit.
-  if (typeof value === 'string') return value.replace(CONTROL, ' ').slice(0, inEnvelope ? 102400 : 4000);
+  if (typeof value === 'string') return value.replace(inEnvelope ? CONTROL_KEEP_LF_TAB : CONTROL, ' ').slice(0, inEnvelope ? 102400 : 4000);
   if (Array.isArray(value)) return value.map((v) => render(v, inEnvelope));
   if (value && typeof value === 'object') {
     const out = {};
@@ -288,8 +290,9 @@ function readPending(dir) {
 const shownOk = (v) => Boolean(v) && typeof v === 'object' && typeof v.truncated === 'boolean' && ['workspaceName', 'approverMaskedEmail'].every((k) => typeof v[k] === 'string' && v[k].length <= 255);
 
 function shownFrom(u) {
-  const name = String(u?.workspaceName ?? '');
-  const email = String(u?.approverMaskedEmail ?? '');
+  // These two are shown in a one-line confirmation, so line breaks and tabs become spaces here.
+  const name = String(u?.workspaceName ?? '').replace(/[\n\t]/g, ' ');
+  const email = String(u?.approverMaskedEmail ?? '').replace(/[\n\t]/g, ' ');
   return {
     workspaceName: name.slice(0, 255),
     approverMaskedEmail: email.slice(0, 255),
