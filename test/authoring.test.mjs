@@ -203,6 +203,7 @@ test('save validates first, never sends an invalid test and needs cost confirmat
   const refused = await h.go(['test', 'save', paidFile, '--approve', approve]);
   assert.equal(refused.last.error.code, 'TEST_COST_CONFIRMATION_REQUIRED');
   assert.match(refused.last.error.message, /1 per matching trace/);
+  assert.match(refused.last.error.message, /--confirm-cost <class>/);
   assert.equal(refused.last.error.details.tests[0].class, 'ai_evaluations');
   assert.equal(h.fake.tests.length, 0);
 

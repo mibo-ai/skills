@@ -1586,7 +1586,7 @@ const num = (v) => (Number.isFinite(v) ? v : '?');
 const COST_MESSAGES = {
   REPLAY_COST_CONFIRMATION_REQUIRED: (d) => `The replay would use ${num(d?.estimatedAiEvaluations)} AI evaluations and ${num(d?.remainingAiEvaluations)} remain. Nothing started. Run again with --confirm-evaluations ${num(d?.estimatedAiEvaluations)} after the user agrees to that number.`,
   SETUP_AI_BUDGET_EXHAUSTED: (d) => `This token has used ${num(d?.usedToday)} of ${num(d?.perDay)} AI evaluations today and the replay needs ${num(d?.estimatedAiEvaluations)} more. Nothing started.`,
-  TEST_COST_CONFIRMATION_REQUIRED: (d) => `An active test would use AI evaluations on live traces. ${Array.isArray(d?.tests) ? d.tests.map((t) => `Test ${num(t?.index)}: class ${String(t?.class).slice(0, 20)}, ${num(t?.aiEvaluationsPerMatchingTrace)} per matching trace`).join('; ') : `Class ${String(d?.class).slice(0, 20)}, ${num(d?.aiEvaluationsPerMatchingTrace)} per matching trace`}. Nothing was saved. Validate, show the user these numbers, and use the approval digest.`,
+  TEST_COST_CONFIRMATION_REQUIRED: (d) => `An active test would use AI evaluations on live traces. ${Array.isArray(d?.tests) ? d.tests.map((t) => `Test ${num(t?.index)}: class ${String(t?.class).slice(0, 20)}, ${num(t?.aiEvaluationsPerMatchingTrace)} per matching trace`).join('; ') : `Class ${String(d?.class).slice(0, 20)}, ${num(d?.aiEvaluationsPerMatchingTrace)} per matching trace`}. Nothing was saved. Validate, show the user these numbers, then run again with --approve <approvalDigest> and --confirm-cost <class>, naming the class the user accepted.`,
 };
 
 // One setup-token request. A per-minute rate limit is retried a bounded number of times inside the wait the server names.
