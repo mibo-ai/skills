@@ -894,7 +894,8 @@ async function cmdLogout(ctx, dir) {
     }
   }
   removeMiboFile(dir, 'setup-token.json');
-  removeMiboFile(dir, 'key-origin.json');
+  // The key stays in .env, and an unrecorded key counts as production-issued, so its origin record stays while the key does.
+  if (!readEnvKey(dir)) removeMiboFile(dir, 'key-origin.json');
   return {
     ok: true,
     command: 'logout',

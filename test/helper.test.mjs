@@ -684,7 +684,19 @@ test('logout also ends a login that waits for its answer and removes key-origin.
   await connect(h2);
   assert.equal(existsSync(h2.p('.mibo', 'key-origin.json')), true);
   await h2.go(['logout']);
-  assert.equal(existsSync(h2.p('.mibo', 'key-origin.json')), false);
+  assert.equal(existsSync(h2.p('.mibo', 'key-origin.json')), true);
+});
+
+test('after logout a key issued by a local stack is never sent to production', async (t) => {
+  const h = await setup(t);
+  h.fake.auto = { afterPolls: 1, outcome: 'approved' };
+  await connect(h);
+  await h.go(['logout']);
+  const before = h.fake.requests.length;
+  const prod = await h.go(['doctor'], { env: { MIBO_API_URL: '' }, fetch: () => { throw new Error('a request reached production'); } });
+  assert.equal(prod.last.key.state, 'unchecked');
+  assert.equal(prod.last.key.reason, 'origin-mismatch');
+  assert.equal(h.fake.requests.length, before);
 });
 
 test('logout treats 401 as already revoked', async (t) => {
